@@ -8,6 +8,7 @@ import android.os.Process
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import io.github.kichikuou.xsystem4.sync.SaveFolderObserver
 import org.libsdl.app.SDLActivity
 import java.io.File
 
@@ -28,6 +29,7 @@ class XSystem4Activity : SDLActivity() {
 
     private lateinit var controlPrefs: GameControlPrefs
     private var sideControlsOverlay: SideControlsOverlay? = null
+    private var saveFolderObserver: SaveFolderObserver? = null
     private var currentGameId: String = "default"
     private var safeLeft = 0
     private var safeTop = 0
@@ -53,7 +55,18 @@ class XSystem4Activity : SDLActivity() {
         // Workaround for https://github.com/libsdl-org/SDL/issues/8995
         SDLActivity.setWindowStyle(true)
 
+        setupSaveFolderObserver()
         setupSideControlsOverlay()
+    }
+
+    private fun setupSaveFolderObserver() {
+        val saveDirPath = intent.getStringExtra(EXTRA_SAVE_DIR) ?: return
+        saveFolderObserver = SaveFolderObserver(
+            context = this,
+            gameName = currentGameId,
+            saveDir = File(saveDirPath),
+            debounceMs = 3000L
+        ).also { it.start() }
     }
 
     private fun setupSideControlsOverlay() {
@@ -69,6 +82,9 @@ class XSystem4Activity : SDLActivity() {
             logicalH = logicalH,
             onPortraitTopAlignChanged = { _ ->
                 refreshOverlayGeometry()
+            },
+            onSyncNowRequested = {
+                saveFolderObserver?.flushNow("manual_overlay")
             }
         )
         overlay.attachTo(layout)
@@ -177,7 +193,13 @@ class XSystem4Activity : SDLActivity() {
     override fun onPause() {
         sideControlsOverlay?.releaseAllInputs()
         XSystem4Native.spatialClear()
+        saveFolderObserver?.flushNow("on_pause")
         super.onPause()
+    }
+
+    override fun onStop() {
+        saveFolderObserver?.flushNow("on_stop")
+        super.onStop()
     }
 
     override fun getLibraries(): Array<String> {
@@ -247,6 +269,9 @@ class XSystem4Activity : SDLActivity() {
     }
 
     override fun onDestroy() {
+        saveFolderObserver?.flushNow("on_destroy")
+        saveFolderObserver?.stop()
+        saveFolderObserver = null
         sideControlsOverlay?.releaseAllInputs()
         XSystem4Native.spatialShutdown()
         try {

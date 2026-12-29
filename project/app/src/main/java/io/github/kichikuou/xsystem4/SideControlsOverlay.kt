@@ -36,7 +36,8 @@ class SideControlsOverlay(
     private val prefs: GameControlPrefs,
     private var logicalW: Int,
     private var logicalH: Int,
-    private val onPortraitTopAlignChanged: (Boolean) -> Unit
+    private val onPortraitTopAlignChanged: (Boolean) -> Unit,
+    private val onSyncNowRequested: (() -> Unit)? = null
 ) : FrameLayout(activity) {
 
     private val density = resources.displayMetrics.density
@@ -264,7 +265,7 @@ class SideControlsOverlay(
             setOnTouchListener { _, _ -> true }
         }
 
-        // Top utility bar: Preset chip + Settings gear
+        // Top utility bar: Preset chip + optional Sync icon + Settings gear
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -275,8 +276,15 @@ class SideControlsOverlay(
         val gearBtn = makeTapButton("⚙", textSizeSp = 13f, heightDp = 32) {
             openSettingsDialog()
         }
-        topRow.addView(presetChip, weightedParams(weight = 1.4f, rightMarginDp = 5))
-        topRow.addView(gearBtn, weightedParams(weight = 1f))
+        topRow.addView(presetChip, weightedParams(weight = 1.3f, rightMarginDp = 4))
+        if (onSyncNowRequested != null) {
+            val syncBtn = makeTapButton("☁", textSizeSp = 12f, heightDp = 32) {
+                onSyncNowRequested.invoke()
+                Toast.makeText(activity, "Google Drive save sync queued", Toast.LENGTH_SHORT).show()
+            }
+            topRow.addView(syncBtn, weightedParams(weight = 0.9f, rightMarginDp = 4))
+        }
+        topRow.addView(gearBtn, weightedParams(weight = 0.9f))
         panel.addView(topRow, rowParams(bottomMarginDp = 10))
 
         // Rance VI dungeon shortcut block: C (Camp), N (Mission), M (Search), D (Escape)
@@ -481,44 +489,44 @@ class SideControlsOverlay(
     }
 
     private fun openSettingsDialog() {
-        val items = arrayOf(
-            "Preset: ${preset.name} (tap to cycle)",
-            "Portrait Top-Align: ${if (portraitTopAlign) "ON" else "OFF"}",
-            "Opacity: $opacityPercent% (tap to cycle)",
-            "Haptic Feedback: ${if (hapticsEnabled) "ON" else "OFF"}",
-            "Sharp Japanese Font (next launch): ${if (sharpFontEnabled) "ON" else "OFF"}"
+        val actions = mutableListOf<Pair<String, () -> Unit>>(
+            "Preset: ${preset.name} (tap to cycle)" to { cyclePreset() },
+            "Portrait Top-Align: ${if (portraitTopAlign) "ON" else "OFF"}" to { togglePortraitTopAlign() },
+            "Opacity: $opacityPercent% (tap to cycle)" to {
+                val nextOpacity = when {
+                    opacityPercent < 30 -> 40
+                    opacityPercent < 50 -> 60
+                    opacityPercent < 70 -> 75
+                    else -> 25
+                }
+                opacityPercent = SideControlsLayoutMath.clampOpacity(nextOpacity)
+                prefs.setOpacityPercent(gameId, opacityPercent)
+                applyOpacity()
+            },
+            "Haptic Feedback: ${if (hapticsEnabled) "ON" else "OFF"}" to {
+                hapticsEnabled = !hapticsEnabled
+                prefs.setHapticsEnabled(gameId, hapticsEnabled)
+            },
+            "Sharp Japanese Font (next launch): ${if (sharpFontEnabled) "ON" else "OFF"}" to {
+                sharpFontEnabled = !sharpFontEnabled
+                prefs.setSharpFontEnabled(gameId, sharpFontEnabled)
+                Toast.makeText(
+                    activity,
+                    "Sharp Japanese font ${if (sharpFontEnabled) "enabled" else "disabled"} (applies on next game launch)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         )
+        if (onSyncNowRequested != null) {
+            actions.add("☁️ Sync Saves Now (Google Drive)" to {
+                onSyncNowRequested.invoke()
+                Toast.makeText(activity, "Google Drive save sync queued", Toast.LENGTH_SHORT).show()
+            })
+        }
         AlertDialog.Builder(activity)
             .setTitle("xsystem4+ Controls")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> cyclePreset()
-                    1 -> togglePortraitTopAlign()
-                    2 -> {
-                        val nextOpacity = when {
-                            opacityPercent < 30 -> 40
-                            opacityPercent < 50 -> 60
-                            opacityPercent < 70 -> 75
-                            else -> 25
-                        }
-                        opacityPercent = SideControlsLayoutMath.clampOpacity(nextOpacity)
-                        prefs.setOpacityPercent(gameId, opacityPercent)
-                        applyOpacity()
-                    }
-                    3 -> {
-                        hapticsEnabled = !hapticsEnabled
-                        prefs.setHapticsEnabled(gameId, hapticsEnabled)
-                    }
-                    4 -> {
-                        sharpFontEnabled = !sharpFontEnabled
-                        prefs.setSharpFontEnabled(gameId, sharpFontEnabled)
-                        Toast.makeText(
-                            activity,
-                            "Sharp Japanese font ${if (sharpFontEnabled) "enabled" else "disabled"} (applies on next game launch)",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
+                actions.getOrNull(which)?.second?.invoke()
             }
             .setNegativeButton("Close", null)
             .show()

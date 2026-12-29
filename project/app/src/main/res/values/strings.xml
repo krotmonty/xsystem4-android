@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">xsystem4+</string>
+    <string name="action_drive_sync">Google Drive Sync</string>
+    <string name="action_sync_now">Sync Saves Now</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_help">Help</string>
     <string name="action_install_from_zip">Install from ZIP</string>

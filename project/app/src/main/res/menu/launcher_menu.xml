@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
+        android:id="@+id/drive_sync_settings"
+        android:title="@string/action_drive_sync" />
+    <item
+        android:id="@+id/sync_now"
+        android:title="@string/action_sync_now" />
+    <item
         android:id="@+id/refresh"
         android:title="@string/action_refresh" />
     <item
