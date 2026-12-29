@@ -64,6 +64,24 @@ object SideControlsLayoutMath {
     fun clampOpacity(percent: Int): Int =
         percent.coerceIn(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT)
 
+    /**
+     * Converts window-level safe insets into surface-relative insets so cutouts are never
+     * double-counted when SDLSurface itself is positioned below a status bar or cutout.
+     */
+    fun toSurfaceRelativeSafeInsets(
+        windowSafeLeft: Int,
+        windowSafeTop: Int,
+        windowSafeRight: Int,
+        windowSafeBottom: Int,
+        surfaceOriginX: Int,
+        surfaceOriginY: Int
+    ): RectPx = RectPx(
+        left = max(0, windowSafeLeft - max(0, surfaceOriginX)),
+        top = max(0, windowSafeTop - max(0, surfaceOriginY)),
+        right = max(0, windowSafeRight),
+        bottom = max(0, windowSafeBottom)
+    )
+
     fun computeViewport(
         surfaceW: Int,
         surfaceH: Int,

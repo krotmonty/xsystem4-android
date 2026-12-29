@@ -27,6 +27,9 @@ object XSystem4Native {
     private external fun nativeSpatialClear()
 
     @JvmStatic
+    private external fun nativeSpatialShutdown()
+
+    @JvmStatic
     private external fun nativeGetViewport(out6: IntArray): Boolean
 
     fun setSkipToggle(enabled: Boolean) {
@@ -55,6 +58,10 @@ object XSystem4Native {
 
     fun spatialClear() {
         safeCall { nativeSpatialClear() }
+    }
+
+    fun spatialShutdown() {
+        safeCall { nativeSpatialShutdown() }
     }
 
     fun getViewportMetrics(): ViewportMetrics? {

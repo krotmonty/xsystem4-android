@@ -67,8 +67,7 @@ class XSystem4Activity : SDLActivity() {
             prefs = controlPrefs,
             logicalW = logicalW,
             logicalH = logicalH,
-            onPortraitTopAlignChanged = { enabled ->
-                XSystem4Native.setPortraitTopAlign(enabled, safeTop)
+            onPortraitTopAlignChanged = { _ ->
                 refreshOverlayGeometry()
             }
         )
@@ -90,22 +89,38 @@ class XSystem4Activity : SDLActivity() {
 
         layout.requestApplyInsets()
         layout.post {
-            XSystem4Native.setPortraitTopAlign(controlPrefs.isPortraitTopAlign(currentGameId), safeTop)
-            reportSurfaceOrigin()
             refreshOverlayGeometry()
         }
     }
 
     private fun updateSafeInsets(insets: WindowInsets) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val combined = insets.getInsets(
+                WindowInsets.Type.displayCutout() or WindowInsets.Type.systemGestures()
+            )
+            safeLeft = combined.left
+            safeTop = combined.top
+            safeRight = combined.right
+            safeBottom = combined.bottom
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            val gesture = insets.systemGestureInsets
+            val cutout = insets.displayCutout
+            safeLeft = maxOf(cutout?.safeInsetLeft ?: 0, gesture.left)
+            safeTop = maxOf(cutout?.safeInsetTop ?: 0, gesture.top)
+            safeRight = maxOf(cutout?.safeInsetRight ?: 0, gesture.right)
+            safeBottom = maxOf(cutout?.safeInsetBottom ?: 0, gesture.bottom)
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val cutout = insets.displayCutout
-            if (cutout != null) {
-                safeLeft = cutout.safeInsetLeft
-                safeTop = cutout.safeInsetTop
-                safeRight = cutout.safeInsetRight
-                safeBottom = cutout.safeInsetBottom
-                return
-            }
+            safeLeft = cutout?.safeInsetLeft ?: 0
+            safeTop = cutout?.safeInsetTop ?: 0
+            safeRight = cutout?.safeInsetRight ?: 0
+            safeBottom = cutout?.safeInsetBottom ?: 0
+            return
         }
         safeLeft = 0
         safeTop = 0
@@ -113,11 +128,12 @@ class XSystem4Activity : SDLActivity() {
         safeBottom = 0
     }
 
-    private fun reportSurfaceOrigin() {
-        val surface = mSurface ?: return
+    private fun reportSurfaceOrigin(): Pair<Int, Int> {
+        val surface = mSurface ?: return 0 to 0
         val loc = IntArray(2)
         surface.getLocationOnScreen(loc)
         XSystem4Native.setSurfaceOrigin(loc[0], loc[1])
+        return loc[0] to loc[1]
     }
 
     private fun refreshOverlayGeometry() {
@@ -126,17 +142,26 @@ class XSystem4Activity : SDLActivity() {
         val h = surface.height
         if (w <= 0 || h <= 0) return
 
+        val (originX, originY) = reportSurfaceOrigin()
+        val relInsets = SideControlsLayoutMath.toSurfaceRelativeSafeInsets(
+            windowSafeLeft = safeLeft,
+            windowSafeTop = safeTop,
+            windowSafeRight = safeRight,
+            windowSafeBottom = safeBottom,
+            surfaceOriginX = originX,
+            surfaceOriginY = originY
+        )
+
         val topAlign = controlPrefs.isPortraitTopAlign(currentGameId)
-        XSystem4Native.setPortraitTopAlign(topAlign, safeTop)
-        reportSurfaceOrigin()
+        XSystem4Native.setPortraitTopAlign(topAlign, relInsets.top)
 
         sideControlsOverlay?.updateGeometry(
             surfaceW = w,
             surfaceH = h,
-            safeLeft = safeLeft,
-            safeTop = safeTop,
-            safeRight = safeRight,
-            safeBottom = safeBottom,
+            safeLeft = relInsets.left,
+            safeTop = relInsets.top,
+            safeRight = relInsets.right,
+            safeBottom = relInsets.bottom,
             nativeMetrics = XSystem4Native.getViewportMetrics()
         )
     }
@@ -180,51 +205,50 @@ class XSystem4Activity : SDLActivity() {
 
     // Crisp Android system Japanese Gothic/Mincho font option for dense kanji legibility.
     // ":0" selects the Japanese face in NotoSansCJK-Regular.ttc / NotoSerifCJK-Regular.ttc.
-    private fun sharpJapaneseFontArgs(rc: Map<String, String>): List<String> {
-        val fontDir = File(Environment.getRootDirectory(), "fonts")
-        fun findFont(vararg candidates: String): String? =
-            candidates.firstOrNull { File(fontDir, it.substringBefore(':')).isFile }
-                ?.let { File(fontDir, it).path }
-
-        val args = mutableListOf<String>()
-        if ("font-gothic" !in rc) {
-            findFont("NotoSansCJK-Regular.ttc:0", "NotoSansJP-Regular.otf")
-                ?.let { args += listOf("--font-gothic", it) }
-        }
-        if ("font-mincho" !in rc) {
-            findFont("NotoSerifCJK-Regular.ttc:0", "NotoSerifJP-Regular.otf")
-                ?.let { args += listOf("--font-mincho", it) }
-        }
-        return args
-    }
+    private fun sharpJapaneseFontArgs(rc: Map<String, String>): List<String> =
+        systemCjkFontArgs(
+            rc = rc,
+            gothicCandidates = arrayOf("NotoSansCJK-Regular.ttc:0", "NotoSansJP-Regular.otf"),
+            minchoCandidates = arrayOf("NotoSerifCJK-Regular.ttc:0", "NotoSerifJP-Regular.otf")
+        )
 
     // The bundled fonts lack many simplified Chinese characters, so use the system fonts unless
     // the game's .xsys4rc specifies fonts. ":2" selects the simplified Chinese face in the Noto
     // CJK font collections.
-    private fun chineseFontArgs(rc: Map<String, String>): List<String> {
+    private fun chineseFontArgs(rc: Map<String, String>): List<String> =
+        systemCjkFontArgs(
+            rc = rc,
+            gothicCandidates = arrayOf(
+                "NotoSansCJK-Regular.ttc:2",  // Android 7.0+
+                "NotoSansSC-Regular.otf",     // Android 6.0
+                "NotoSansHans-Regular.otf",   // Android 5.x
+            ),
+            minchoCandidates = arrayOf("NotoSerifCJK-Regular.ttc:2")
+        )
+
+    private fun systemCjkFontArgs(
+        rc: Map<String, String>,
+        gothicCandidates: Array<String>,
+        minchoCandidates: Array<String>
+    ): List<String> {
         val fontDir = File(Environment.getRootDirectory(), "fonts")
-        fun findFont(vararg candidates: String): String? =
+        fun findFont(candidates: Array<String>): String? =
             candidates.firstOrNull { File(fontDir, it.substringBefore(':')).isFile }
                 ?.let { File(fontDir, it).path }
 
         val args = mutableListOf<String>()
         if ("font-gothic" !in rc) {
-            findFont(
-                "NotoSansCJK-Regular.ttc:2",  // Android 7.0+
-                "NotoSansSC-Regular.otf",     // Android 6.0
-                "NotoSansHans-Regular.otf",   // Android 5.x
-            )?.let { args += listOf("--font-gothic", it) }
+            findFont(gothicCandidates)?.let { args += listOf("--font-gothic", it) }
         }
         if ("font-mincho" !in rc) {
-            // Android 9+. Otherwise the bundled HanaMinA, which covers simplified Chinese (but in Japanese shapes).
-            findFont("NotoSerifCJK-Regular.ttc:2")?.let { args += listOf("--font-mincho", it) }
+            findFont(minchoCandidates)?.let { args += listOf("--font-mincho", it) }
         }
         return args
     }
 
     override fun onDestroy() {
         sideControlsOverlay?.releaseAllInputs()
-        XSystem4Native.spatialClear()
+        XSystem4Native.spatialShutdown()
         try {
             // Let SDL stop and join its native thread before terminating the game process.
             super.onDestroy()

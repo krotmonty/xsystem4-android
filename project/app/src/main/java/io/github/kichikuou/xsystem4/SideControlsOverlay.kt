@@ -50,7 +50,8 @@ class SideControlsOverlay(
     private var skipLatched: Boolean = false
     private val heldKeys = mutableSetOf<Int>()
     private var rmbHeld: Boolean = false
-    private var strafeHeld: Boolean = false
+    private val activeStrafeDirs = mutableSetOf<Boolean>()
+    private val holdResetters = mutableListOf<() -> Unit>()
 
     private var lastLayout: SideBarLayout? = null
 
@@ -156,6 +157,7 @@ class SideControlsOverlay(
     }
 
     fun releaseAllInputs() {
+        holdResetters.forEach { it() }
         val keysCopy = heldKeys.toList()
         heldKeys.clear()
         for (keyCode in keysCopy) {
@@ -165,8 +167,8 @@ class SideControlsOverlay(
             rmbHeld = false
             XSystem4Native.sendRightClick(false)
         }
-        if (strafeHeld) {
-            strafeHeld = false
+        if (activeStrafeDirs.isNotEmpty()) {
+            activeStrafeDirs.clear()
             XSystem4Native.sendLogicalClick(0, 0, false)
         }
         if (skipLatched) {
@@ -203,6 +205,8 @@ class SideControlsOverlay(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             setPadding(dp(6), dp(8), dp(6), dp(14))
+            // Consume misses/gaps inside the visible side bar so they never fire SDLSurface right-click.
+            setOnTouchListener { _, _ -> true }
         }
 
         // Shoulder strafe row: << and >>
@@ -257,6 +261,7 @@ class SideControlsOverlay(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             setPadding(dp(6), dp(8), dp(6), dp(12))
+            setOnTouchListener { _, _ -> true }
         }
 
         // Top utility bar: Preset chip + Settings gear
@@ -349,6 +354,7 @@ class SideControlsOverlay(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnTouchListener { _, _ -> true }
         }
         portraitPresetButton = makeTapButton(preset.shortLabel, textSizeSp = 11f, heightDp = 38) {
             cyclePreset()
@@ -406,9 +412,20 @@ class SideControlsOverlay(
     }
 
     private fun sendStrafe(strafeLeft: Boolean, pressed: Boolean) {
-        strafeHeld = pressed
-        val (lx, ly) = SideControlsLayoutMath.computeStrafeLogicalCoords(logicalW, logicalH, strafeLeft)
-        XSystem4Native.sendLogicalClick(lx, ly, pressed)
+        if (pressed) {
+            activeStrafeDirs.add(strafeLeft)
+            val (lx, ly) = SideControlsLayoutMath.computeStrafeLogicalCoords(logicalW, logicalH, strafeLeft)
+            XSystem4Native.sendLogicalClick(lx, ly, true)
+        } else {
+            activeStrafeDirs.remove(strafeLeft)
+            val remaining = activeStrafeDirs.firstOrNull()
+            if (remaining != null) {
+                val (lx, ly) = SideControlsLayoutMath.computeStrafeLogicalCoords(logicalW, logicalH, remaining)
+                XSystem4Native.sendLogicalClick(lx, ly, true)
+            } else {
+                XSystem4Native.sendLogicalClick(0, 0, false)
+            }
+        }
     }
 
     private fun applyPresetVisibility() {
@@ -452,12 +469,13 @@ class SideControlsOverlay(
                 hiddenRestoreChip.visibility = if (rightHasSpace) View.VISIBLE else View.GONE
             }
         }
+        applyOpacity()
     }
 
     private fun applyOpacity() {
         val alpha = opacityPercent / 100f
         leftPanel.alpha = alpha
-        rightPanel.alpha = alpha
+        rightPanel.alpha = if (preset == ControlPreset.VN) max(0.20f, alpha * 0.75f) else alpha
         portraitDock.alpha = alpha
         hiddenRestoreChip.alpha = max(0.25f, alpha * 0.7f)
     }
@@ -527,6 +545,12 @@ class SideControlsOverlay(
     ): TextView {
         val tv = createBaseButton(label, textSizeSp, heightDp)
         var down = false
+        holdResetters += {
+            if (down) {
+                down = false
+                styleButton(tv, pressed = false, active = false)
+            }
+        }
         tv.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -566,9 +590,17 @@ class SideControlsOverlay(
                     styleButton(tv, pressed = true, active = false)
                     true
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    val inside = event.x in 0f..v.width.toFloat() && event.y in 0f..v.height.toFloat()
+                    styleButton(tv, pressed = inside, active = false)
+                    true
+                }
                 MotionEvent.ACTION_UP -> {
+                    val inside = event.x in 0f..v.width.toFloat() && event.y in 0f..v.height.toFloat()
                     styleButton(tv, pressed = false, active = false)
-                    onTap()
+                    if (inside) {
+                        onTap()
+                    }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -604,12 +636,13 @@ class SideControlsOverlay(
                     setStroke(dp(1), Color.argb(230, 255, 196, 92))
                 }
                 pressed -> {
-                    setColor(Color.argb(120, 255, 255, 255))
+                    setColor(Color.argb(92, 255, 255, 255))
                     setStroke(dp(1), Color.argb(210, 255, 255, 255))
                 }
                 else -> {
-                    setColor(Color.argb(48, 255, 255, 255))
-                    setStroke(dp(1), Color.argb(100, 255, 255, 255))
+                    // OLED-friendly dark translucent outline (subtle dark fill + crisp hairline border)
+                    setColor(Color.argb(26, 255, 255, 255))
+                    setStroke(dp(1), Color.argb(90, 255, 255, 255))
                 }
             }
         }

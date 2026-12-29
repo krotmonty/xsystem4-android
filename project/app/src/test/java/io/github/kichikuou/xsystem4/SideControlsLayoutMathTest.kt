@@ -146,4 +146,27 @@ class SideControlsLayoutMathTest {
         assertEquals(40, SideControlsLayoutMath.clampOpacity(40))
         assertEquals(80, SideControlsLayoutMath.clampOpacity(120))
     }
+
+    @Test
+    fun surfaceRelativeSafeInsets_subtractsSurfaceOriginWithoutDoubleCounting() {
+        val rel = SideControlsLayoutMath.toSurfaceRelativeSafeInsets(
+            windowSafeLeft = 108,
+            windowSafeTop = 108,
+            windowSafeRight = 48,
+            windowSafeBottom = 64,
+            surfaceOriginX = 108,
+            surfaceOriginY = 108
+        )
+        assertEquals(RectPx(0, 0, 48, 64), rel)
+
+        val relFullscreen = SideControlsLayoutMath.toSurfaceRelativeSafeInsets(
+            windowSafeLeft = 108,
+            windowSafeTop = 108,
+            windowSafeRight = 48,
+            windowSafeBottom = 64,
+            surfaceOriginX = 0,
+            surfaceOriginY = 0
+        )
+        assertEquals(RectPx(108, 108, 48, 64), relFullscreen)
+    }
 }
