@@ -4,6 +4,8 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.view.View
 import android.view.WindowInsets
@@ -26,12 +28,20 @@ class XSystem4Activity : SDLActivity() {
         const val EXTRA_VIEW_WIDTH = "VIEW_WIDTH"
         const val EXTRA_VIEW_HEIGHT = "VIEW_HEIGHT"
         const val COMMAND_OPEN_PLAYING_MANUAL = 0x8000  // xsystem4/src/hll/SystemService.c
+        private const val ACTIVE_MARKER_HEARTBEAT_MS = 3 * 60 * 1000L
     }
 
     private lateinit var controlPrefs: GameControlPrefs
     private var sideControlsOverlay: SideControlsOverlay? = null
     private var saveFolderObserver: SaveFolderObserver? = null
     private var activeMarkerFile: File? = null
+    private val activeMarkerHandler = Handler(Looper.getMainLooper())
+    private val activeMarkerHeartbeat = object : Runnable {
+        override fun run() {
+            writeGameActiveMarker()
+            activeMarkerHandler.postDelayed(this, ACTIVE_MARKER_HEARTBEAT_MS)
+        }
+    }
     private var currentGameId: String = "default"
     private var safeLeft = 0
     private var safeTop = 0
@@ -59,6 +69,7 @@ class XSystem4Activity : SDLActivity() {
 
         setupSaveFolderObserver()
         writeGameActiveMarker()
+        activeMarkerHandler.postDelayed(activeMarkerHeartbeat, ACTIVE_MARKER_HEARTBEAT_MS)
         setupSideControlsOverlay()
     }
 
@@ -308,6 +319,7 @@ class XSystem4Activity : SDLActivity() {
     }
 
     override fun onDestroy() {
+        activeMarkerHandler.removeCallbacks(activeMarkerHeartbeat)
         sideControlsOverlay?.releaseAllInputs()
         XSystem4Native.resetInputState()
         try {

@@ -562,25 +562,28 @@ class SaveSyncEngine(
         return SyncOutcome(gameKey, pushed, pulled, conflicts, deferred, unchanged)
     }
 
-    /** True while a live `<saveDir>/.game-active` marker indicates an active game writer. */
+    /**
+     * True while a fresh `<saveDir>/.game-active` marker indicates an active game writer.
+     * Enforces both TTL freshness (refreshed by XSystem4Activity heartbeat; defends against PID
+     * reuse after a crash) and `/proc/<pid>` liveness on Linux/Android (immediate crash release).
+     */
     internal fun isGameActiveMarkerFresh(
         local: File,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         val marker = File(local, ".game-active")
         if (!marker.isFile) return false
+        val mtime = marker.lastModified()
+        if (mtime <= 0L || nowMs - mtime >= GAME_ACTIVE_TTL_MS || mtime - nowMs > 60_000L) {
+            return false
+        }
         val pid = try {
             marker.readText(Charsets.UTF_8).trim().toIntOrNull()
         } catch (_: IOException) {
             null
         }
-        // On Android/Linux, /proc/<pid> is authoritative regardless of play-session duration.
         if (pid != null && pid > 0 && File.separatorChar == '/' && File("/proc").isDirectory) {
             return File("/proc", pid.toString()).isDirectory
-        }
-        val mtime = marker.lastModified()
-        if (mtime <= 0L || nowMs - mtime >= GAME_ACTIVE_TTL_MS || mtime - nowMs > 60_000L) {
-            return false
         }
         return true
     }
