@@ -53,6 +53,7 @@ object SaveSyncRules {
     const val STATE_FILENAME = ".sync-state.json"
     const val BACKUPS_DIRNAME = ".backups"
     const val MAX_PRE_BACKUPS = 30
+    const val MAX_CONFLICT_BACKUPS = 30
 
     val FORBIDDEN_SEGMENTS = setOf("_sync", "_tracker", "_bugnet_relay")
 
@@ -176,10 +177,19 @@ object SaveSyncRules {
     }
 
     private fun globMatch(nameLower: String, pattern: String): Boolean {
-        val regexBody = pattern.lowercase(Locale.ROOT)
-            .split('*')
-            .joinToString(".*") { part -> Regex.escape(part).replace("\\?", ".") }
-        return Regex("^$regexBody$").matches(nameLower)
+        val regexBody = StringBuilder("^")
+        for (ch in pattern.lowercase(Locale.ROOT)) {
+            when (ch) {
+                '*' -> regexBody.append(".*")
+                '?' -> regexBody.append('.')
+                else -> {
+                    if (ch in "\\.[]{}()^$|+") regexBody.append('\\')
+                    regexBody.append(ch)
+                }
+            }
+        }
+        regexBody.append('$')
+        return Regex(regexBody.toString()).matches(nameLower)
     }
 
     private const val HEX_DIGITS = "0123456789abcdef"

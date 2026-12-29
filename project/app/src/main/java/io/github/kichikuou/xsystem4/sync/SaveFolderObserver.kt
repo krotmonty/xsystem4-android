@@ -7,6 +7,21 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 
+/** Pure-JVM coalescing policy for non-urgent pause/stop flush requests. */
+internal object SaveFolderFlushCoalescer {
+    const val COALESCE_WINDOW_MS = 1500L
+
+    fun isUrgent(reason: String): Boolean =
+        reason == "on_destroy" || reason == "manual_overlay"
+
+    fun shouldCoalesce(
+        reason: String,
+        nowMs: Long,
+        lastNonUrgentFlushMs: Long,
+        windowMs: Long = COALESCE_WINDOW_MS
+    ): Boolean = !isUrgent(reason) && nowMs - lastNonUrgentFlushMs < windowMs
+}
+
 /**
  * Watches the active game's `SaveData` folder inside `:game` and signals the main process
  * after a debounce window so `WorkManager` uploads changes safely even if `:game` is killed.
@@ -19,6 +34,7 @@ class SaveFolderObserver(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var observer: FileObserver? = null
+    private var lastNonUrgentFlushMs = Long.MIN_VALUE
     private val pendingTrigger = Runnable {
         SaveSyncCoordinator.requestSyncFromAnyProcess(
             context = context,
@@ -46,6 +62,11 @@ class SaveFolderObserver(
     }
 
     fun flushNow(reason: String) {
+        val now = System.currentTimeMillis()
+        if (SaveFolderFlushCoalescer.shouldCoalesce(reason, now, lastNonUrgentFlushMs)) return
+        if (!SaveFolderFlushCoalescer.isUrgent(reason)) {
+            lastNonUrgentFlushMs = now
+        }
         mainHandler.removeCallbacks(pendingTrigger)
         SaveSyncCoordinator.requestSyncFromAnyProcess(
             context = context,

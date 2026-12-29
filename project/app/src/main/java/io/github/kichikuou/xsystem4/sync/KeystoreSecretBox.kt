@@ -108,6 +108,8 @@ class AndroidKeystoreCipher internal constructor(
     companion object {
         private val keyLock = Any()
 
+        fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+
         internal fun isKeyInvalidationError(t: Throwable): Boolean {
             var cur: Throwable? = t
             var depth = 0
@@ -324,7 +326,16 @@ class SyncPreferencesStore(context: Context) {
     fun clearTokens() {
         secrets.remove(KEY_ACCESS_TOKEN)
         secrets.remove(KEY_REFRESH_TOKEN)
-        meta.edit().remove(KEY_ACCESS_EXPIRY_MS).apply()
+        val editor = meta.edit().remove(KEY_ACCESS_EXPIRY_MS)
+        for (key in meta.all.keys) {
+            if (key.startsWith(STATUS_BADGE_PREFIX) ||
+                key.startsWith(STATUS_TS_PREFIX) ||
+                key.startsWith(STATUS_MSG_PREFIX)
+            ) {
+                editor.remove(key)
+            }
+        }
+        editor.apply()
     }
 
     fun getDevFolderId(): String =
@@ -351,17 +362,19 @@ class SyncPreferencesStore(context: Context) {
     }
 
     fun getGameStatus(gameKey: String): GameSyncStatus {
-        val defaultBadge = if (isSignedIn()) SyncBadge.PENDING else SyncBadge.NOT_CONNECTED
-        val rawBadge = meta.getString("status_badge_$gameKey", null)
+        if (!isSignedIn()) {
+            return GameSyncStatus(SyncBadge.NOT_CONNECTED, 0L, "Not connected")
+        }
+        val rawBadge = meta.getString(STATUS_BADGE_PREFIX + gameKey, null)
         val badge = rawBadge?.let {
             try {
                 SyncBadge.valueOf(it)
             } catch (_: IllegalArgumentException) {
-                defaultBadge
+                SyncBadge.PENDING
             }
-        } ?: defaultBadge
-        val ts = meta.getLong("status_ts_$gameKey", 0L)
-        val summary = meta.getString("status_msg_$gameKey", null) ?: ""
+        } ?: SyncBadge.PENDING
+        val ts = meta.getLong(STATUS_TS_PREFIX + gameKey, 0L)
+        val summary = meta.getString(STATUS_MSG_PREFIX + gameKey, null) ?: ""
         return GameSyncStatus(badge, ts, summary)
     }
 
@@ -372,9 +385,9 @@ class SyncPreferencesStore(context: Context) {
         timestampMs: Long = System.currentTimeMillis()
     ) {
         meta.edit()
-            .putString("status_badge_$gameKey", badge.name)
-            .putLong("status_ts_$gameKey", timestampMs)
-            .putString("status_msg_$gameKey", summary)
+            .putString(STATUS_BADGE_PREFIX + gameKey, badge.name)
+            .putLong(STATUS_TS_PREFIX + gameKey, timestampMs)
+            .putString(STATUS_MSG_PREFIX + gameKey, summary)
             .apply()
     }
 
@@ -392,5 +405,8 @@ class SyncPreferencesStore(context: Context) {
         private const val KEY_DEV_FOLDER_ID = "dev_folder_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_EXTRA_EXCLUDES = "extra_excludes"
+        private const val STATUS_BADGE_PREFIX = "status_badge_"
+        private const val STATUS_TS_PREFIX = "status_ts_"
+        private const val STATUS_MSG_PREFIX = "status_msg_"
     }
 }

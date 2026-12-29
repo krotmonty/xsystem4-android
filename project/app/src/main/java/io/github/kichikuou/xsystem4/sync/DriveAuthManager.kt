@@ -1,7 +1,11 @@
 package io.github.kichikuou.xsystem4.sync
 
+import android.content.Context
 import android.util.Log
+import androidx.work.WorkManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -13,6 +17,8 @@ import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicLong
 
 class DriveAuthRequiredException(message: String) : IOException(message)
 
@@ -27,8 +33,18 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
 
     fun isSignedIn(): Boolean = prefs.isSignedIn()
 
-    fun signOut() {
-        prefs.clearTokens()
+    fun signOut(context: Context? = null) {
+        synchronized(tokenLock) {
+            authGeneration.incrementAndGet()
+            prefs.clearTokens()
+        }
+        if (context != null) {
+            try {
+                WorkManager.getInstance(context.applicationContext)
+                    .cancelAllWorkByTag(SaveSyncCoordinator.SYNC_WORK_TAG)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     suspend fun signInInteractive(
@@ -46,8 +62,15 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
 
         var server: ServerSocket? = null
         try {
-            server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
-            val port = server.localPort
+            val listeningServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+            server = listeningServer
+            coroutineContext[Job]?.invokeOnCompletion {
+                try {
+                    listeningServer.close()
+                } catch (_: IOException) {
+                }
+            }
+            val port = listeningServer.localPort
             val redirectUri = "http://127.0.0.1:$port/callback"
             val authUrl = OAuthPkceMath.buildAuthorizeUrl(
                 clientId = config.clientId,
@@ -64,15 +87,18 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
             val deadline = System.currentTimeMillis() + timeoutMs
             var callback: LoopbackCallbackResult? = null
             while (callback == null) {
-                val remaining = (deadline - System.currentTimeMillis()).toInt()
-                if (remaining <= 0) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("Google sign-in cancelled")
+                }
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) {
                     return@withContext Result.failure(IOException("Google sign-in timed out"))
                 }
-                server.soTimeout = remaining
+                server.soTimeout = remaining.coerceAtMost(ACCEPT_POLL_MS).toInt().coerceAtLeast(1)
                 val socket = try {
                     server.accept()
                 } catch (_: SocketTimeoutException) {
-                    return@withContext Result.failure(IOException("Google sign-in timed out"))
+                    continue
                 }
                 socket.use { client ->
                     client.soTimeout = 5_000
@@ -116,8 +142,12 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
                 }
             }
 
-            exchangeAuthorizationCode(config, callback!!.code!!, verifier, redirectUri)
+            val isActiveCheck: () -> Boolean = { coroutineContext.isActive }
+            if (!isActiveCheck()) throw CancellationException("Google sign-in cancelled")
+            exchangeAuthorizationCode(config, callback!!.code!!, verifier, redirectUri, isActiveCheck)
             Result.success(Unit)
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: Throwable) {
             Log.w(TAG, "Interactive Google Drive sign-in failed: ${t.javaClass.simpleName}")
             Result.failure(t)
@@ -129,27 +159,39 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
         }
     }
 
-    @Synchronized
-    fun getValidAccessToken(forceRefresh: Boolean = false): String {
-        val config = prefs.loadClientConfig()
-            ?: throw DriveAuthRequiredException("Google Drive OAuth client is not configured")
-        if (!forceRefresh) {
-            val cached = prefs.loadAccessToken()
+    fun getValidAccessToken(forceRefresh: Boolean = false): String = synchronized(refreshLock) {
+        val state = synchronized(tokenLock) {
+            val gen = authGeneration.get()
+            val cfg = prefs.loadClientConfig()
+                ?: throw DriveAuthRequiredException("Google Drive OAuth client is not configured")
+            val cached = if (!forceRefresh) prefs.loadAccessToken() else null
             if (cached != null && cached.second - System.currentTimeMillis() > EXPIRY_SAFETY_MS) {
-                return cached.first
+                Quad(cfg, gen, cached.first, "")
+            } else {
+                val rt = prefs.loadRefreshToken()
+                    ?: throw DriveAuthRequiredException("Google Drive sign-in required")
+                Quad(cfg, gen, null, rt)
             }
         }
-        val refreshToken = prefs.loadRefreshToken()
-            ?: throw DriveAuthRequiredException("Google Drive sign-in required")
-        return refreshAccessToken(config, refreshToken)
+        state.cachedAccessToken ?: refreshAccessToken(state.config, state.refreshToken, state.generation)
     }
+
+    private data class Quad(
+        val config: OAuthClientConfig,
+        val generation: Long,
+        val cachedAccessToken: String?,
+        val refreshToken: String
+    )
 
     private fun exchangeAuthorizationCode(
         config: OAuthClientConfig,
         code: String,
         codeVerifier: String,
-        redirectUri: String
+        redirectUri: String,
+        isActiveCheck: () -> Boolean = { true }
     ) {
+        if (!isActiveCheck()) throw CancellationException("Google sign-in cancelled")
+        val startGen = synchronized(tokenLock) { authGeneration.get() }
         val form = mutableListOf(
             "grant_type" to "authorization_code",
             "code" to code,
@@ -161,6 +203,7 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
             form.add("client_secret" to config.clientSecret)
         }
         val (httpCode, body) = postForm(config.tokenUri, form)
+        if (!isActiveCheck()) throw CancellationException("Google sign-in cancelled")
         if (httpCode !in 200..299) {
             val errType = parseOAuthError(body)
             throw DriveAuthRequiredException("Token exchange failed (HTTP $httpCode: $errType)")
@@ -172,19 +215,33 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
         if (accessToken.isEmpty()) {
             throw DriveAuthRequiredException("Token exchange returned empty access token")
         }
-        val effectiveRefresh = refreshToken ?: prefs.loadRefreshToken()
-            ?: throw DriveAuthRequiredException("Google did not return a refresh token; revoke & retry")
-        val saved = prefs.saveTokens(
-            accessToken = accessToken,
-            refreshToken = effectiveRefresh,
-            expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L
-        )
+        val saved = synchronized(tokenLock) {
+            if (!isActiveCheck()) throw CancellationException("Google sign-in cancelled")
+            if (authGeneration.get() != startGen) {
+                throw DriveAuthRequiredException("Drive signed out during sign-in")
+            }
+            val effectiveRefresh = refreshToken ?: prefs.loadRefreshToken()
+                ?: throw DriveAuthRequiredException("Google did not return a refresh token; revoke & retry")
+            val ok = prefs.saveTokens(
+                accessToken = accessToken,
+                refreshToken = effectiveRefresh,
+                expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L
+            )
+            if (ok) {
+                authGeneration.incrementAndGet()
+            }
+            ok
+        }
         if (!saved) {
             throw IOException("Failed to encrypt Drive tokens in Android Keystore")
         }
     }
 
-    private fun refreshAccessToken(config: OAuthClientConfig, refreshToken: String): String {
+    private fun refreshAccessToken(
+        config: OAuthClientConfig,
+        refreshToken: String,
+        startGen: Long
+    ): String {
         val form = mutableListOf(
             "grant_type" to "refresh_token",
             "refresh_token" to refreshToken,
@@ -198,7 +255,11 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
             val errType = parseOAuthError(body)
             if (httpCode == 400 || httpCode == 401) {
                 if (errType == "invalid_grant" || errType == "unauthorized_client") {
-                    prefs.clearTokens()
+                    synchronized(tokenLock) {
+                        if (authGeneration.get() == startGen && prefs.loadRefreshToken() == refreshToken) {
+                            prefs.clearTokens()
+                        }
+                    }
                 }
                 throw DriveAuthRequiredException("Drive authorization expired ($errType)")
             }
@@ -211,11 +272,16 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
         if (accessToken.isEmpty()) {
             throw DriveAuthRequiredException("Token refresh returned empty access token")
         }
-        val saved = prefs.saveTokens(
-            accessToken = accessToken,
-            refreshToken = rotatedRefresh,
-            expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L
-        )
+        val saved = synchronized(tokenLock) {
+            if (authGeneration.get() != startGen) {
+                throw DriveAuthRequiredException("Drive signed out during token refresh")
+            }
+            prefs.saveTokens(
+                accessToken = accessToken,
+                refreshToken = rotatedRefresh,
+                expiresAtMs = System.currentTimeMillis() + expiresInSec * 1000L
+            )
+        }
         if (!saved) {
             throw IOException("Failed to store refreshed Drive token in Keystore")
         }
@@ -276,9 +342,14 @@ class DriveAuthManager(private val prefs: SyncPreferencesStore) {
     }
 
     companion object {
+        internal val tokenLock = Any()
+        internal val refreshLock = Any()
+        internal val authGeneration = AtomicLong(0L)
+
         private const val TAG = "DriveAuthManager"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 15_000
+        private const val ACCEPT_POLL_MS = 500L
         private const val EXPIRY_SAFETY_MS = 60_000L
     }
 }

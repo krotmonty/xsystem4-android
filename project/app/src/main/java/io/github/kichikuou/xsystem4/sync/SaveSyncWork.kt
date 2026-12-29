@@ -16,12 +16,15 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 
 internal enum class SyncRunResult {
@@ -39,12 +42,21 @@ object SaveSyncCoordinator {
     const val EXTRA_REASON = "sync_reason"
     const val EXTRA_GAME_KEY = "sync_game_key"
     const val EXTRA_CONFLICT_COUNT = "sync_conflict_count"
+    const val SYNC_WORK_TAG = "xsystem4_save_sync"
 
     private const val TAG = "SaveSyncCoordinator"
     private val gameLocks = ConcurrentHashMap<String, ReentrantLock>()
 
-    private fun lockFor(gameKey: String): ReentrantLock =
-        gameLocks.getOrPut(gameKey) { ReentrantLock() }
+    /** API-21-safe replacement for ConcurrentHashMap.getOrPut (Java 8 computeIfAbsent). */
+    private fun lockFor(gameKey: String): ReentrantLock {
+        while (true) {
+            gameLocks[gameKey]?.let { return it }
+            val created = ReentrantLock()
+            val existing = gameLocks.putIfAbsent(gameKey, created)
+            if (existing == null) return created
+            return existing
+        }
+    }
 
     /**
      * Safe to invoke from the `:game` process (which calls `Process.killProcess` in `onDestroy()`).
@@ -56,18 +68,26 @@ object SaveSyncCoordinator {
         gameName: String,
         saveDirPath: String,
         reason: String
-    ) {
+    ): Boolean {
+        val gameKey = try {
+            SaveSyncRules.sanitizeGameKey(gameName)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
         val intent = Intent(ACTION_REQUEST_SAVE_SYNC).apply {
             component = ComponentName(context.packageName, SaveSyncTriggerReceiver::class.java.name)
             setPackage(context.packageName)
             putExtra(EXTRA_GAME_NAME, gameName)
+            putExtra(EXTRA_GAME_KEY, gameKey)
             putExtra(EXTRA_SAVE_DIR, saveDirPath)
             putExtra(EXTRA_REASON, reason)
         }
-        try {
+        return try {
             context.applicationContext.sendBroadcast(intent)
+            true
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to dispatch save-sync broadcast ($reason): ${t.javaClass.simpleName}")
+            false
         }
     }
 
@@ -108,11 +128,12 @@ object SaveSyncCoordinator {
             .setInputData(input)
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .addTag(SYNC_WORK_TAG)
             .build()
 
         WorkManager.getInstance(appContext).enqueueUniqueWork(
             "save_sync_$gameKey",
-            ExistingWorkPolicy.REPLACE,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
             request
         )
     }
@@ -120,7 +141,7 @@ object SaveSyncCoordinator {
     /**
      * Bounded pull-only pre-launch check in the main process before starting `XSystem4Activity`.
      * Never writes to Drive during the bounded wait so a timeout can never leave partial uploads;
-     * if local changes or timeout occur, a background WorkManager sync is queued seamlessly.
+     * a commit gate guarantees a timed-out IO thread cannot overwrite [saveDir] after this returns.
      */
     suspend fun runBoundedPreLaunchPull(
         context: Context,
@@ -138,17 +159,34 @@ object SaveSyncCoordinator {
             return false
         }
 
-        val result = withTimeoutOrNull(timeoutMs) {
-            withContext(Dispatchers.IO) {
-                runSyncForGame(
-                    context = appContext,
-                    prefs = prefs,
-                    gameName = gameName,
-                    gameKey = gameKey,
-                    saveDir = saveDir,
-                    pullOnly = true,
-                    lockWaitMs = timeoutMs
-                )
+        val cancelled = AtomicBoolean(false)
+        val commitGate = Any()
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+        val cancelCheck: () -> Boolean = {
+            cancelled.get() || System.nanoTime() >= deadlineNanos
+        }
+
+        val result = try {
+            withTimeoutOrNull(timeoutMs) {
+                withContext(Dispatchers.IO) {
+                    runSyncForGame(
+                        context = appContext,
+                        prefs = prefs,
+                        gameName = gameName,
+                        gameKey = gameKey,
+                        saveDir = saveDir,
+                        pullOnly = true,
+                        lockWaitMs = timeoutMs,
+                        shouldCancel = cancelCheck,
+                        commitGate = commitGate
+                    )
+                }
+            }
+        } finally {
+            // Synchronize on the exact commitGate that wraps SaveSyncEngine.pullUnit's rename
+            // loop so a timed-out IO thread can never mutate saveDir after this returns.
+            synchronized(commitGate) {
+                cancelled.set(true)
             }
         }
         if (result == null || result == SyncRunResult.RETRY) {
@@ -165,8 +203,11 @@ object SaveSyncCoordinator {
         gameKey: String,
         saveDir: File,
         pullOnly: Boolean,
-        lockWaitMs: Long = 30_000L
+        lockWaitMs: Long = 30_000L,
+        shouldCancel: () -> Boolean = { false },
+        commitGate: Any? = null
     ): SyncRunResult {
+        if (shouldCancel()) throw CancellationException("Save sync cancelled")
         val lock = lockFor(gameKey)
         val acquired = try {
             lock.tryLock(lockWaitMs, TimeUnit.MILLISECONDS)
@@ -183,13 +224,33 @@ object SaveSyncCoordinator {
                 notifyStatusChanged(context, gameKey, conflictCount = 0)
                 return SyncRunResult.FAILURE
             }
-            val remote = DriveRestSaveStore(auth, prefs.getDevFolderId())
+            val remote = DriveRestSaveStore(
+                auth = auth,
+                devFolderId = prefs.getDevFolderId(),
+                connectTimeoutMs = if (pullOnly) {
+                    DriveRestSaveStore.PRELAUNCH_CONNECT_TIMEOUT_MS
+                } else {
+                    DriveRestSaveStore.DEFAULT_CONNECT_TIMEOUT_MS
+                },
+                readTimeoutMs = if (pullOnly) {
+                    DriveRestSaveStore.PRELAUNCH_READ_TIMEOUT_MS
+                } else {
+                    DriveRestSaveStore.DEFAULT_READ_TIMEOUT_MS
+                },
+                shouldCancel = shouldCancel
+            )
             val engine = SaveSyncEngine(
                 remote = remote,
                 deviceId = prefs.getDeviceName(),
                 extraExcludes = prefs.getExtraExcludes()
             )
-            val outcome = engine.syncGame(gameName, saveDir, pullOnly = pullOnly)
+            val outcome = engine.syncGame(
+                gameName,
+                saveDir,
+                pullOnly = pullOnly,
+                shouldCancel = shouldCancel,
+                commitGate = commitGate
+            )
             val badge = when {
                 outcome.conflicts.isNotEmpty() -> SyncBadge.CONFLICT_BACKED_UP
                 outcome.deferred.isNotEmpty() -> SyncBadge.PENDING
@@ -258,7 +319,16 @@ class SaveSyncWorker(
         val saveDirPath = inputData.getString(SaveSyncCoordinator.EXTRA_SAVE_DIR)
             ?: return@withContext Result.failure()
         val prefs = SyncPreferencesStore(applicationContext)
-        if (!prefs.isSignedIn()) return@withContext Result.failure()
+        if (!prefs.isSignedIn()) {
+            val gameKey = try {
+                SaveSyncRules.sanitizeGameKey(gameName)
+            } catch (_: IllegalArgumentException) {
+                return@withContext Result.failure()
+            }
+            prefs.setGameStatus(gameKey, SyncBadge.NOT_CONNECTED, "Drive not connected")
+            SaveSyncCoordinator.notifyStatusChanged(applicationContext, gameKey, conflictCount = 0)
+            return@withContext Result.failure()
+        }
 
         val gameKey = try {
             SaveSyncRules.sanitizeGameKey(gameName)
@@ -266,6 +336,7 @@ class SaveSyncWorker(
             return@withContext Result.failure()
         }
 
+        val workerContext = currentCoroutineContext()
         when (
             SaveSyncCoordinator.runSyncForGame(
                 context = applicationContext,
@@ -273,7 +344,8 @@ class SaveSyncWorker(
                 gameName = gameName,
                 gameKey = gameKey,
                 saveDir = File(saveDirPath),
-                pullOnly = false
+                pullOnly = false,
+                shouldCancel = { isStopped || !workerContext.isActive }
             )
         ) {
             SyncRunResult.SUCCESS -> Result.success()

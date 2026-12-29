@@ -3,14 +3,30 @@ package io.github.kichikuou.xsystem4.sync
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.TreeMap
+import java.util.concurrent.CancellationException
 
 class SaveSyncEngine(
     private val remote: RemoteSaveStore,
     private val deviceId: String = "android",
     private val extraExcludes: Set<String> = emptySet()
 ) {
-    fun syncGame(gameName: String, localDir: File, pullOnly: Boolean = false): SyncOutcome {
+    /** Injectable rename hook for deterministic transactional-rollback tests. */
+    internal var fileReplacer: (File, File) -> Boolean = { tmp, dst -> replaceFile(tmp, dst) }
+
+    fun syncGame(
+        gameName: String,
+        localDir: File,
+        pullOnly: Boolean = false,
+        shouldCancel: () -> Boolean = { false },
+        commitGate: Any? = null
+    ): SyncOutcome {
+        fun checkCancelled() {
+            if (shouldCancel()) throw CancellationException("Save sync cancelled")
+        }
+
+        checkCancelled()
         val local = SaveSyncRules.validateSafeLocalDir(localDir)
         val gameKey = SaveSyncRules.sanitizeGameKey(gameName)
         if (!local.exists() && !local.mkdirs() && !local.isDirectory) {
@@ -30,7 +46,8 @@ class SaveSyncEngine(
             .filterKeys { SaveSyncRules.isEligibleFilename(it, extraExcludes) }
             .toMutableMap()
 
-        val rawManifest = remote.readManifest(gameKey)
+        checkCancelled()
+        val (rawManifest, _) = remote.readManifestWithRevision(gameKey)
         val parsedManifest = SaveSyncCodec.parseManifest(rawManifest)
         if (rawManifest != null && parsedManifest == null) {
             // Do not clobber a temporarily unreadable or malformed remote manifest.
@@ -57,12 +74,33 @@ class SaveSyncEngine(
             localBytes[child.name] = bytes
         }
 
+        // Case-insensitive filename collision guard: never mix or overwrite differently cased
+        // siblings on case-insensitive filesystems; defer them safely.
+        val collidedNames = (localFiles.keys + remoteManifest.keys)
+            .groupBy { it.lowercase(Locale.ROOT) }
+            .filterValues { it.size > 1 }
+            .values.flatten().toSet()
+        if (collidedNames.isNotEmpty()) {
+            deferred.addAll(collidedNames.sorted())
+            for (name in collidedNames) {
+                localFiles.remove(name)
+                localBytes.remove(name)
+                remoteManifest.remove(name)
+            }
+        }
+
         val units = TreeMap<String, MutableList<String>>()
         for (name in (localFiles.keys + remoteManifest.keys).sorted()) {
             val group = SaveSyncRules.detectSlotGroup(name)
-            val key = if (group != null) "group:$group" else "file:$name"
+            val key = if (group != null) {
+                "group:${group.lowercase(Locale.ROOT)}"
+            } else {
+                "file:${name.lowercase(Locale.ROOT)}"
+            }
             units.getOrPut(key) { mutableListOf() }.add(name)
         }
+
+        val gameActive = isGameActiveMarkerFresh(local)
 
         fun writeLocalBackup(filename: String, bytes: ByteArray) {
             atomicWriteLocal(File(File(local, SaveSyncRules.BACKUPS_DIRNAME), filename), bytes, null)
@@ -77,17 +115,73 @@ class SaveSyncEngine(
             }
         }
 
-        fun pushUnit(names: List<String>, backupExisting: Boolean) {
+        /** stat1 -> readBytes -> stat2, retry once after 50ms; returns null if unstable. */
+        fun readStableLocal(name: String, expected: SaveFileEntry): ByteArray? {
+            val file = File(local, name)
+            for (attempt in 0..1) {
+                if (file.isFile) {
+                    val len1 = file.length()
+                    val mt1 = file.lastModified()
+                    val bytes = try {
+                        file.readBytes()
+                    } catch (_: IOException) {
+                        null
+                    }
+                    val len2 = file.length()
+                    val mt2 = file.lastModified()
+                    if (bytes != null &&
+                        len1 == len2 && mt1 == mt2 &&
+                        bytes.size.toLong() == len1 &&
+                        len1 == expected.size && mt1 == expected.mtimeMs &&
+                        SaveSyncRules.sha256Hex(bytes) == expected.sha256
+                    ) {
+                        return bytes
+                    }
+                }
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(50L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
+                }
+            }
+            return null
+        }
+
+        fun stableLocalUnit(names: Collection<String>): Map<String, ByteArray>? {
+            val result = LinkedHashMap<String, ByteArray>()
+            for (name in names.sorted()) {
+                checkCancelled()
+                val snap = localFiles[name] ?: return null
+                val bytes = readStableLocal(name, snap) ?: return null
+                result[name] = bytes
+            }
+            return result
+        }
+
+        fun pushUnit(
+            names: List<String>,
+            backupExisting: Boolean,
+            stableBytes: Map<String, ByteArray>
+        ) {
+            checkCancelled()
             val ts = SaveSyncRules.utcStampNow()
             for (name in names) {
+                checkCancelled()
                 val lp = localFiles[name] ?: continue
-                val data = localBytes[name] ?: continue
+                val data = stableBytes[name] ?: continue
                 if (backupExisting) {
-                    val old = downloadOrNull(gameKey, name)
+                    // 404 (null) safely skips backup; transient IOException propagates so the
+                    // unit is aborted rather than overwriting an unbacked-up remote file.
+                    val old = remote.downloadFile(gameKey, name)
                     if (old != null && !old.contentEquals(data)) {
+                        checkCancelled()
                         remote.uploadBackup(gameKey, "pre-$ts-$name", old)
                     }
                 }
+                checkCancelled()
                 remote.uploadFile(gameKey, name, data)
                 val updated = SaveFileEntry(
                     size = lp.size,
@@ -102,42 +196,186 @@ class SaveSyncEngine(
             }
         }
 
+        data class OriginalLocal(val bytes: ByteArray?, val mtimeMs: Long)
+
+        fun restoreOriginal(name: String, original: OriginalLocal) {
+            val dst = File(local, name)
+            val bytes = original.bytes
+            if (bytes == null) {
+                if (dst.exists() && !dst.delete()) {
+                    throw IOException("Rollback could not delete newly created file ${dst.path}")
+                }
+                return
+            }
+            val tmp = File(local, ".${name}.${System.nanoTime()}.rollback.tmp")
+            try {
+                FileOutputStream(tmp).use { out ->
+                    out.write(bytes)
+                    try {
+                        out.fd.sync()
+                    } catch (_: IOException) {
+                    }
+                }
+                if (!replaceFile(tmp, dst)) {
+                    throw IOException("Rollback could not atomically restore ${dst.path}")
+                }
+                dst.setLastModified(original.mtimeMs)
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
+
+        /**
+         * Atomically commits a whole slot group: stage + fsync all sibling temps first,
+         * then rename all. Any failure during commit rolls back every already-replaced file
+         * to exact original bytes + lastModified (or deletes newly created files).
+         * Returns false when local files changed since the snapshot (unit deferred).
+         */
         fun pullUnit(
             names: List<String>,
             backupExisting: Boolean,
             downloaded: Map<String, ByteArray>
-        ) {
-            val ts = SaveSyncRules.utcStampNow()
+        ): Boolean {
+            checkCancelled()
+            // Re-stat existing local files immediately before staging (H8).
             for (name in names) {
-                val rm = remoteManifest[name] ?: continue
-                val data = downloaded[name] ?: continue
+                val snap = localFiles[name]
                 val dst = File(local, name)
-                if (backupExisting && dst.isFile) {
-                    val old = dst.readBytes()
-                    if (!old.contentEquals(data)) {
-                        writeLocalBackup("pre-$ts-$name", old)
+                if (snap != null) {
+                    if (!dst.isFile || dst.length() != snap.size || dst.lastModified() != snap.mtimeMs) {
+                        return false
+                    }
+                } else if (dst.exists()) {
+                    return false
+                }
+            }
+
+            checkCancelled()
+            val ts = SaveSyncRules.utcStampNow()
+            val originals = LinkedHashMap<String, OriginalLocal>()
+            val staged = LinkedHashMap<String, File>()
+            val replaced = LinkedHashMap<String, OriginalLocal>()
+            try {
+                // Stage every sibling temp and fsync BEFORE renaming ANY target.
+                for (name in names) {
+                    checkCancelled()
+                    val data = downloaded[name] ?: continue
+                    val dst = File(local, name)
+                    originals[name] = if (dst.isFile) {
+                        OriginalLocal(dst.readBytes(), dst.lastModified())
+                    } else {
+                        OriginalLocal(null, 0L)
+                    }
+                    val tmp = File(local, ".${name}.${System.nanoTime()}.tmp")
+                    FileOutputStream(tmp).use { out ->
+                        out.write(data)
+                        try {
+                            out.fd.sync()
+                        } catch (_: IOException) {
+                        }
+                    }
+                    staged[name] = tmp
+                }
+
+                if (backupExisting) {
+                    for (name in names) {
+                        checkCancelled()
+                        val data = downloaded[name] ?: continue
+                        val old = originals[name]?.bytes ?: continue
+                        if (!old.contentEquals(data)) {
+                            writeLocalBackup("pre-$ts-$name", old)
+                        }
                     }
                 }
-                atomicWriteLocal(dst, data, rm.mtimeMs)
-                baseFiles[name] = SaveFileEntry(
-                    size = rm.size,
-                    sha256 = rm.sha256,
-                    mtimeMs = rm.mtimeMs,
-                    group = rm.group,
-                    device = rm.device
-                )
-                pulled.add(name)
+
+                val commitBlock: () -> Unit = {
+                    var commitFailure: Throwable? = null
+                    for (name in names) {
+                        val tmp = staged[name] ?: continue
+                        val dst = File(local, name)
+                        try {
+                            // Gate check runs inside commitGate right before each local commit.
+                            checkCancelled()
+                            if (!fileReplacer(tmp, dst)) {
+                                throw IOException("Cannot replace ${dst.path} from staged ${tmp.path}")
+                            }
+                        } catch (t: Throwable) {
+                            commitFailure = t
+                            break
+                        }
+                        replaced[name] = originals.getValue(name)
+                        val rm = remoteManifest[name]
+                        if (rm != null) {
+                            try {
+                                dst.setLastModified(rm.mtimeMs)
+                            } catch (_: IOException) {
+                            }
+                        }
+                    }
+
+                    if (commitFailure != null) {
+                        val rollbackErrors = mutableListOf<Throwable>()
+                        for ((name, original) in replaced.entries.reversed()) {
+                            try {
+                                restoreOriginal(name, original)
+                            } catch (rbErr: Throwable) {
+                                rollbackErrors.add(rbErr)
+                            }
+                        }
+                        if (commitFailure is CancellationException && rollbackErrors.isEmpty()) {
+                            throw commitFailure
+                        }
+                        val ex = IOException(
+                            "Transactional pull failed for unit ${names.joinToString(", ")}",
+                            commitFailure
+                        )
+                        for (rbErr in rollbackErrors) {
+                            ex.addSuppressed(rbErr)
+                        }
+                        throw ex
+                    }
+                }
+                if (commitGate != null) {
+                    synchronized(commitGate) { commitBlock() }
+                } else {
+                    commitBlock()
+                }
+
+                for (name in names) {
+                    val rm = remoteManifest[name] ?: continue
+                    baseFiles[name] = SaveFileEntry(
+                        size = rm.size,
+                        sha256 = rm.sha256,
+                        mtimeMs = rm.mtimeMs,
+                        group = rm.group,
+                        device = rm.device
+                    )
+                    pulled.add(name)
+                }
+                return true
+            } finally {
+                for (tmp in staged.values) {
+                    if (tmp.exists()) tmp.delete()
+                }
             }
         }
 
         for (unitKey in units.keys) {
+            checkCancelled()
             val names = units.getValue(unitKey).sorted()
             val localPresent = names.filter { it in localFiles }.associateWith { localFiles.getValue(it) }
             val remotePresent = names.filter { it in remoteManifest }.associateWith { remoteManifest.getValue(it) }
 
+            // H7 self-heal: a file whose local bytes still match baseFiles but which vanished
+            // from the remote manifest (lost to a stale concurrent manifest write) needs re-push.
+            val missingRemoteBaseline = !pullOnly && localPresent.keys.any { name ->
+                name !in remoteManifest &&
+                    name in baseFiles &&
+                    localPresent.getValue(name).sha256 == baseFiles.getValue(name).sha256
+            }
             val localChanged = localPresent.keys.any { name ->
                 name !in baseFiles || localPresent.getValue(name).sha256 != baseFiles.getValue(name).sha256
-            }
+            } || missingRemoteBaseline
             val remoteChanged = remotePresent.keys.any { name ->
                 name !in baseFiles || remotePresent.getValue(name).sha256 != baseFiles.getValue(name).sha256
             }
@@ -159,8 +397,9 @@ class SaveSyncEngine(
             if (remoteChanged) {
                 var integrityOk = true
                 for (name in remotePresent.keys.sorted()) {
+                    checkCancelled()
                     val rm = remotePresent.getValue(name)
-                    val bytes = downloadOrNull(gameKey, name)
+                    val bytes = downloadOrNull(gameKey, name, ::checkCancelled)
                     if (bytes == null ||
                         bytes.size.toLong() != rm.size ||
                         SaveSyncRules.sha256Hex(bytes) != rm.sha256
@@ -181,12 +420,21 @@ class SaveSyncEngine(
                     if (pullOnly) {
                         deferred.addAll(localPresent.keys.sorted())
                     } else {
-                        pushUnit(localPresent.keys.sorted(), backupExisting = true)
-                        manifestDirty = true
+                        val stable = stableLocalUnit(localPresent.keys)
+                        if (stable == null) {
+                            deferred.addAll(localPresent.keys.sorted())
+                        } else {
+                            pushUnit(localPresent.keys.sorted(), backupExisting = true, stable)
+                            manifestDirty = true
+                        }
                     }
                 }
                 remoteChanged && !localChanged -> {
-                    pullUnit(remotePresent.keys.sorted(), backupExisting = true, downloaded)
+                    if (gameActive) {
+                        deferred.addAll(remotePresent.keys.sorted())
+                    } else if (!pullUnit(remotePresent.keys.sorted(), backupExisting = true, downloaded)) {
+                        deferred.addAll(remotePresent.keys.sorted())
+                    }
                 }
                 localChanged && remoteChanged -> {
                     val localMtime = unitMtime(localPresent)
@@ -198,60 +446,102 @@ class SaveSyncEngine(
                             // Local is newer; defer conflict push to background WorkManager.
                             deferred.addAll(localPresent.keys.sorted())
                         } else {
+                            val stable = stableLocalUnit(localPresent.keys)
+                            if (stable == null) {
+                                deferred.addAll(localPresent.keys.sorted())
+                                continue
+                            }
                             val remoteDev = unitDevice(remotePresent, fallback = "remote")
                             for (name in remotePresent.keys.sorted()) {
+                                checkCancelled()
                                 val loserBytes = downloaded[name] ?: continue
                                 val bakName = "conflict-$ts-$remoteDev-$name"
                                 writeLocalBackup(bakName, loserBytes)
+                                checkCancelled()
                                 remote.uploadBackup(gameKey, bakName, loserBytes)
                             }
-                            pushUnit(localPresent.keys.sorted(), backupExisting = false)
+                            pushUnit(localPresent.keys.sorted(), backupExisting = false, stable)
                             manifestDirty = true
                             conflicts.add("$unitLabel: local won ($deviceTag), remote backed up")
                         }
                     } else {
+                        val stable = stableLocalUnit(localPresent.keys)
+                        if (stable == null || gameActive) {
+                            deferred.addAll(bothNames)
+                            continue
+                        }
                         val localDev = SaveSyncRules.sanitizeDeviceTag(deviceTag, fallback = "android")
                         for (name in localPresent.keys.sorted()) {
-                            val loserBytes = localBytes[name] ?: continue
+                            checkCancelled()
+                            val loserBytes = stable[name] ?: continue
                             val bakName = "conflict-$ts-$localDev-$name"
                             writeLocalBackup(bakName, loserBytes)
                             if (!pullOnly) {
+                                checkCancelled()
                                 remote.uploadBackup(gameKey, bakName, loserBytes)
                             }
                         }
-                        pullUnit(remotePresent.keys.sorted(), backupExisting = false, downloaded)
-                        conflicts.add(
-                            "$unitLabel: remote won (${unitDevice(remotePresent)}), local backed up"
-                        )
+                        if (!pullUnit(remotePresent.keys.sorted(), backupExisting = false, downloaded)) {
+                            deferred.addAll(remotePresent.keys.sorted())
+                        } else {
+                            conflicts.add(
+                                "$unitLabel: remote won (${unitDevice(remotePresent)}), local backed up"
+                            )
+                        }
                     }
                 }
                 else -> unchanged.addAll(names)
             }
         }
 
-        // Remote manifest LAST: merge with latest remote manifest so concurrent pushes from
-        // another device for unrelated slots are never dropped.
+        // Remote manifest LAST: optimistic-concurrency merge with up to 3 retries so
+        // concurrent pushes from another device for unrelated slots are never dropped.
         if (!pullOnly && manifestDirty) {
             val pushedSet = pushed.toSet()
-            val merged = LinkedHashMap<String, SaveFileEntry>()
-            val latest = SaveSyncCodec.parseManifest(remote.readManifest(gameKey))
-            if (latest != null) {
-                merged.putAll(latest.files)
-            }
-            for ((name, entry) in remoteManifest) {
-                if (name in pushedSet || name !in merged) {
-                    merged[name] = entry
+            for (attempt in 0 until MAX_MANIFEST_ATTEMPTS) {
+                checkCancelled()
+                val (latestRaw, revision) = remote.readManifestWithRevision(gameKey)
+                val latest = SaveSyncCodec.parseManifest(latestRaw)
+                val merged = LinkedHashMap<String, SaveFileEntry>()
+                if (latest != null) {
+                    merged.putAll(latest.files)
+                }
+                for ((name, entry) in remoteManifest) {
+                    if (name in pushedSet || name !in merged) {
+                        merged[name] = entry
+                    }
+                }
+                val manifest = SyncManifest(
+                    version = 1,
+                    game = gameKey,
+                    updatedAt = SaveSyncRules.utcIsoNow(),
+                    files = merged
+                )
+                checkCancelled()
+                if (remote.writeManifestIfUnchanged(
+                        gameKey,
+                        SaveSyncCodec.encodeManifest(manifest),
+                        revision
+                    )
+                ) {
+                    break
+                }
+                // Revision changed concurrently: refresh non-pushed entries only so our
+                // freshly pushed entries are never overwritten by stale remote metadata.
+                if (latest != null) {
+                    for ((k, v) in latest.files) {
+                        if (k !in pushedSet) {
+                            remoteManifest[k] = v
+                        }
+                    }
+                }
+                if (attempt == MAX_MANIFEST_ATTEMPTS - 1) {
+                    throw IOException("Remote manifest changed concurrently; retry next sync cycle")
                 }
             }
-            val manifest = SyncManifest(
-                version = 1,
-                game = gameKey,
-                updatedAt = SaveSyncRules.utcIsoNow(),
-                files = merged
-            )
-            remote.writeManifest(gameKey, SaveSyncCodec.encodeManifest(manifest))
         }
 
+        checkCancelled()
         val encodedState = SaveSyncCodec.encodeState(SyncState(version = 1, files = baseFiles))
         if (stateRaw == null || stateRaw.trim() != encodedState) {
             atomicWriteLocal(statePath, encodedState.toByteArray(Charsets.UTF_8), null)
@@ -260,7 +550,10 @@ class SaveSyncEngine(
         pruneLocalPreBackups(local)
         if (!pullOnly) {
             try {
+                checkCancelled()
                 remote.prunePreBackups(gameKey, SaveSyncRules.MAX_PRE_BACKUPS)
+            } catch (e: DriveAuthRequiredException) {
+                throw e
             } catch (_: IOException) {
                 // Backup pruning is best-effort; never fail the sync cycle for it.
             }
@@ -269,9 +562,39 @@ class SaveSyncEngine(
         return SyncOutcome(gameKey, pushed, pulled, conflicts, deferred, unchanged)
     }
 
-    private fun downloadOrNull(gameKey: String, filename: String): ByteArray? {
+    /** True while a live `<saveDir>/.game-active` marker indicates an active game writer. */
+    internal fun isGameActiveMarkerFresh(
+        local: File,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val marker = File(local, ".game-active")
+        if (!marker.isFile) return false
+        val pid = try {
+            marker.readText(Charsets.UTF_8).trim().toIntOrNull()
+        } catch (_: IOException) {
+            null
+        }
+        // On Android/Linux, /proc/<pid> is authoritative regardless of play-session duration.
+        if (pid != null && pid > 0 && File.separatorChar == '/' && File("/proc").isDirectory) {
+            return File("/proc", pid.toString()).isDirectory
+        }
+        val mtime = marker.lastModified()
+        if (mtime <= 0L || nowMs - mtime >= GAME_ACTIVE_TTL_MS || mtime - nowMs > 60_000L) {
+            return false
+        }
+        return true
+    }
+
+    private fun downloadOrNull(
+        gameKey: String,
+        filename: String,
+        checkCancelled: () -> Unit
+    ): ByteArray? {
+        checkCancelled()
         return try {
             remote.downloadFile(gameKey, filename)
+        } catch (e: DriveAuthRequiredException) {
+            throw e
         } catch (_: IOException) {
             null
         }
@@ -307,12 +630,15 @@ class SaveSyncEngine(
     private fun pruneLocalPreBackups(local: File) {
         val dir = File(local, SaveSyncRules.BACKUPS_DIRNAME)
         if (!dir.isDirectory) return
-        val preFiles = dir.listFiles { file, name ->
-            file.isFile && name.startsWith("pre-")
-        }?.toList().orEmpty()
-        preFiles
+        val all = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        pruneByPrefix(all, "pre-", SaveSyncRules.MAX_PRE_BACKUPS)
+        pruneByPrefix(all, "conflict-", SaveSyncRules.MAX_CONFLICT_BACKUPS)
+    }
+
+    private fun pruneByPrefix(files: List<File>, prefix: String, keepNewest: Int) {
+        files.filter { it.name.startsWith(prefix) }
             .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
-            .dropLast(SaveSyncRules.MAX_PRE_BACKUPS)
+            .dropLast(keepNewest)
             .forEach { it.delete() }
     }
 
@@ -332,10 +658,10 @@ class SaveSyncEngine(
                     // fsync is not supported on all host filesystems.
                 }
             }
-            if (!tmp.renameTo(dest)) {
+            if (!fileReplacer(tmp, dest)) {
                 val backup = File(parent, ".${dest.name}.${System.nanoTime()}.old")
                 val movedExisting = dest.exists() && dest.renameTo(backup)
-                if (!tmp.renameTo(dest)) {
+                if (!fileReplacer(tmp, dest)) {
                     if (movedExisting) backup.renameTo(dest)
                     throw IOException("Cannot atomically move ${tmp.path} to ${dest.path}")
                 }
@@ -346,6 +672,25 @@ class SaveSyncEngine(
             }
         } finally {
             if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    internal companion object {
+        const val MAX_MANIFEST_ATTEMPTS = 3
+        const val GAME_ACTIVE_TTL_MS = 10 * 60 * 1000L
+
+        /** Cross-platform replacement: Windows File.renameTo does not overwrite an existing target. */
+        internal fun replaceFile(tmp: File, dst: File): Boolean {
+            if (tmp.renameTo(dst)) return true
+            if (!dst.exists()) return false
+            val backup = File(dst.parentFile, ".${dst.name}.${System.nanoTime()}.old")
+            if (!dst.renameTo(backup)) return false
+            if (!tmp.renameTo(dst)) {
+                backup.renameTo(dst)
+                return false
+            }
+            backup.delete()
+            return true
         }
     }
 }

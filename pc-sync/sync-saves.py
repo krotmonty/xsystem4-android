@@ -15,6 +15,7 @@ Contract (Wave 2, Option A):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -34,6 +35,8 @@ MANIFEST_FILENAME = "sync-manifest.json"
 BACKUPS_DIRNAME = ".backups"
 MANIFEST_VERSION = 1
 MAX_PRE_BACKUPS = 30
+MAX_CONFLICT_BACKUPS = 30
+SYNC_LOCK_FILENAME = ".sync-lock"
 
 FORBIDDEN_PATH_SEGMENTS = {"_sync", "_tracker", "_bugnet_relay"}
 FORBIDDEN_GAME_KEYS = FORBIDDEN_PATH_SEGMENTS | {".backups"}
@@ -53,6 +56,14 @@ _SLOT_GROUP_RE = re.compile(
 )
 _DEVICE_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _PREFERRED_MTIME_EXTENSIONS = {".asd", ".rsm"}
+
+
+class SyncLockedError(OSError):
+    """Raised when another sync process holds ``<local>/.sync-lock``."""
+
+
+class _UnitDeferredError(Exception):
+    """Internal signal to defer a whole unit without leaving torn files."""
 
 
 @dataclass
@@ -190,12 +201,12 @@ def _file_entry(path: Path, group: str | None = None, device: str | None = None)
     )
 
 
-def atomic_write_bytes(path: Path, data: bytes, mtime_ms: int | None = None) -> None:
-    """Write ``data`` via a sibling temp file, fsync, and atomic ``os.replace``."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _stage_temp_bytes(parent: Path, name: str, data: bytes) -> Path:
+    """Write ``data`` to a sibling temp file, fsync it, and return its path."""
+    parent = Path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        prefix=f".{name}.", suffix=".tmp", dir=str(parent)
     )
     tmp = Path(tmp_name)
     try:
@@ -203,17 +214,34 @@ def atomic_write_bytes(path: Path, data: bytes, mtime_ms: int | None = None) -> 
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        last_error: PermissionError | None = None
-        for attempt in range(6):
-            try:
-                os.replace(tmp, path)
-                last_error = None
-                break
-            except PermissionError as exc:
-                last_error = exc
-                time.sleep(0.05 * (attempt + 1))
-        if last_error is not None:
-            raise last_error
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return tmp
+
+
+def _replace_with_retry(tmp: Path, path: Path) -> None:
+    last_error: PermissionError | None = None
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.05 * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+
+
+def atomic_write_bytes(path: Path, data: bytes, mtime_ms: int | None = None) -> None:
+    """Write ``data`` via a sibling temp file, fsync, and atomic ``os.replace``."""
+    path = Path(path)
+    tmp = _stage_temp_bytes(path.parent, path.name, data)
+    try:
+        _replace_with_retry(tmp, path)
         if mtime_ms is not None:
             ts = mtime_ms / 1000.0
             os.utime(path, (ts, ts))
@@ -223,6 +251,77 @@ def atomic_write_bytes(path: Path, data: bytes, mtime_ms: int | None = None) -> 
         except OSError:
             pass
         raise
+
+
+def _stable_read_local(path: Path) -> tuple[bytes, os.stat_result] | None:
+    """Read a local save only if two surrounding stats agree (retry once)."""
+    for attempt in range(2):
+        try:
+            st1 = path.stat()
+            data = path.read_bytes()
+            st2 = path.stat()
+        except OSError:
+            return None
+        if (
+            st1.st_size == st2.st_size == len(data)
+            and st1.st_mtime_ns == st2.st_mtime_ns
+        ):
+            return data, st2
+        if attempt == 0:
+            time.sleep(0.05)
+    return None
+
+
+@contextlib.contextmanager
+def _acquire_sync_lock(local_dir: Path | str, lock_timeout_s: float = 2.0):
+    """Acquire an inter-process lock on ``<local>/.sync-lock``."""
+    raw = Path(local_dir)
+    lock_path = raw if raw.name == SYNC_LOCK_FILENAME else raw / SYNC_LOCK_FILENAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+        except OSError:
+            pass
+        acquired = False
+        deadline = time.monotonic() + max(0.0, float(lock_timeout_s))
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise SyncLockedError(f"sync lock busy: {lock_path}") from exc
+                time.sleep(0.05)
+        try:
+            yield lock_path
+        finally:
+            if acquired:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
 
 
 def atomic_write_json(path: Path, obj: Any) -> None:
@@ -297,23 +396,39 @@ def _backup_bytes(backups_dir: Path, filename: str, data: bytes) -> None:
     atomic_write_bytes(backups_dir / filename, data)
 
 
-def _prune_pre_backups(backups_dir: Path, limit: int = MAX_PRE_BACKUPS) -> None:
+def _prune_backups(backups_dir: Path, prefix: str, limit: int) -> None:
     if not backups_dir.is_dir():
         return
     try:
-        pre_files = [
+        matching = [
             p
             for p in backups_dir.iterdir()
-            if p.is_file() and p.name.startswith("pre-")
+            if p.is_file() and p.name.startswith(prefix)
         ]
     except OSError:
         return
-    pre_files.sort(key=lambda p: (p.stat().st_mtime, p.name))
-    for stale in pre_files[:-limit]:
+    try:
+        matching.sort(key=lambda p: (p.stat().st_mtime, p.name))
+    except OSError:
+        return
+    excess = len(matching) - max(0, limit)
+    if excess <= 0:
+        return
+    for stale in matching[:excess]:
         try:
             stale.unlink()
         except OSError:
             pass
+
+
+def _prune_pre_backups(backups_dir: Path, limit: int = MAX_PRE_BACKUPS) -> None:
+    _prune_backups(backups_dir, "pre-", limit)
+
+
+def _prune_conflict_backups(
+    backups_dir: Path, limit: int = MAX_CONFLICT_BACKUPS
+) -> None:
+    _prune_backups(backups_dir, "conflict-", limit)
 
 
 def _unit_mtime(present: dict[str, FileEntry]) -> int:
@@ -352,6 +467,8 @@ def sync_game(
     drive_root: Path | str = DEFAULT_DRIVE_ROOT,
     device_id: str | None = None,
     extra_excludes: Sequence[str] = (),
+    lock_timeout_s: float = 2.0,
+    min_age_ms: int = 0,
 ) -> SyncReport:
     """Bi-directionally merge a game's save folder with the shared Drive copy."""
     local = validate_safe_dir(local_dir)
@@ -370,6 +487,26 @@ def sync_game(
     local.mkdir(parents=True, exist_ok=True)
     remote_game.mkdir(parents=True, exist_ok=True)
 
+    with _acquire_sync_lock(local, lock_timeout_s=lock_timeout_s):
+        return _sync_game_locked(
+            game_key=game_key,
+            local=local,
+            remote_game=remote_game,
+            device_id=device_id,
+            extra_excludes=extra_excludes,
+            min_age_ms=min_age_ms,
+        )
+
+
+def _sync_game_locked(
+    *,
+    game_key: str,
+    local: Path,
+    remote_game: Path,
+    device_id: str | None,
+    extra_excludes: Sequence[str],
+    min_age_ms: int,
+) -> SyncReport:
     excludes = tuple(extra_excludes or ())
     device_tag = _sanitize_device_tag(device_id, _default_device_tag())
     report = SyncReport(game_key=game_key)
@@ -393,15 +530,45 @@ def sync_game(
         remote_manifest = {}
 
     local_files: dict[str, FileEntry] = {}
+    local_bytes: dict[str, bytes] = {}
+    local_stats: dict[str, tuple[int, int]] = {}
+    unstable_local: set[str] = set()
+    recent_local: set[str] = set()
     for child in sorted(local.iterdir(), key=lambda p: p.name):
-        if child.is_file() and is_eligible_filename(child.name, excludes):
-            local_files[child.name] = _file_entry(child)
+        if not (child.is_file() and is_eligible_filename(child.name, excludes)):
+            continue
+        stable = _stable_read_local(child)
+        if stable is None:
+            unstable_local.add(child.name)
+            continue
+        data, st = stable
+        mtime_ms = int(round(st.st_mtime * 1000))
+        local_files[child.name] = FileEntry(
+            size=len(data),
+            sha256=_sha256_bytes(data),
+            mtime_ms=mtime_ms,
+            group=detect_group(child.name),
+        )
+        local_bytes[child.name] = data
+        local_stats[child.name] = (st.st_size, st.st_mtime_ns)
+        if min_age_ms > 0:
+            age_ns = time.time_ns() - st.st_mtime_ns
+            if age_ns < int(min_age_ms) * 1_000_000:
+                recent_local.add(child.name)
 
+    all_names = sorted(set(local_files) | set(remote_manifest) | unstable_local)
     units: dict[str, list[str]] = {}
-    for name in sorted(set(local_files) | set(remote_manifest)):
+    for name in all_names:
         group = detect_group(name)
-        key = f"group:{group}" if group else f"file:{name}"
+        key = f"group:{group.lower()}" if group else f"file:{name.lower()}"
         units.setdefault(key, []).append(name)
+
+    by_lower: dict[str, list[str]] = {}
+    for name in all_names:
+        by_lower.setdefault(name.lower(), []).append(name)
+    colliding_names: set[str] = {
+        name for same in by_lower.values() if len(same) > 1 for name in same
+    }
 
     local_backups = local / BACKUPS_DIRNAME
     remote_backups = remote_game / BACKUPS_DIRNAME
@@ -412,9 +579,10 @@ def sync_game(
             lp = local_files.get(name)
             if lp is None:
                 continue
-            src = local / name
+            data = local_bytes.get(name)
+            if data is None:
+                raise _UnitDeferredError(f"missing snapshotted local bytes for {name}")
             dst = remote_game / name
-            data = src.read_bytes()
             if backup_existing and dst.is_file():
                 try:
                     old = dst.read_bytes()
@@ -424,8 +592,8 @@ def sync_game(
                     _backup_bytes(remote_backups, f"pre-{ts}-{name}", old)
             atomic_write_bytes(dst, data, mtime_ms=lp.mtime_ms)
             updated = FileEntry(
-                size=lp.size,
-                sha256=lp.sha256,
+                size=len(data),
+                sha256=_sha256_bytes(data),
                 mtime_ms=lp.mtime_ms,
                 group=lp.group,
                 device=device_tag,
@@ -434,23 +602,106 @@ def sync_game(
             base_files[name] = updated
             report.pushed.append(name)
 
-    def pull_unit(names: Sequence[str], backup_existing: bool) -> None:
+    def pull_unit(
+        names: Sequence[str],
+        backup_existing: bool,
+        verified_remote: dict[str, bytes],
+        unit_names: Sequence[str] | None = None,
+    ) -> None:
         ts = _utc_timestamp()
+        check_names = sorted(set(unit_names) if unit_names is not None else set(names))
+        # a) Re-stat snapshot: never overwrite a locally edited/active save.
+        for name in check_names:
+            target = local / name
+            try:
+                st = target.stat()
+            except OSError:
+                st = None
+            snap = local_stats.get(name)
+            if snap is None:
+                if st is not None:
+                    raise _UnitDeferredError(f"{name} appeared locally since scan")
+            else:
+                if (
+                    st is None
+                    or not target.is_file()
+                    or (st.st_size, st.st_mtime_ns) != snap
+                ):
+                    raise _UnitDeferredError(f"{name} changed locally since scan")
+        # b) Capture original bytes + mtime and write pre-* backups.
+        staged_payloads: list[tuple[str, FileEntry]] = []
+        originals: dict[str, tuple[bytes, int] | None] = {}
         for name in names:
             rm = remote_manifest.get(name)
             if rm is None:
                 continue
-            src = remote_game / name
+            data = verified_remote.get(name)
+            if data is None:
+                raise _UnitDeferredError(f"missing verified remote bytes for {name}")
             dst = local / name
-            data = src.read_bytes()
-            if backup_existing and dst.is_file():
+            if dst.is_file():
                 try:
-                    old = dst.read_bytes()
+                    old_bytes = dst.read_bytes()
+                    st_old = dst.stat()
+                except OSError as exc:
+                    raise _UnitDeferredError(f"cannot read local {name}") from exc
+                old_mtime_ms = int(round(st_old.st_mtime * 1000))
+                originals[name] = (old_bytes, old_mtime_ms)
+                if backup_existing and old_bytes != data:
+                    _backup_bytes(local_backups, f"pre-{ts}-{name}", old_bytes)
+            else:
+                originals[name] = None
+            staged_payloads.append((name, rm))
+        # c) Stage EVERY file before replacing ANY target, then d) commit.
+        staged: list[tuple[str, Path, FileEntry]] = []
+        replaced: list[str] = []
+        try:
+            for name, rm in staged_payloads:
+                tmp = _stage_temp_bytes(local, name, verified_remote[name])
+                staged.append((name, tmp, rm))
+            try:
+                for name, tmp, rm in staged:
+                    dst = local / name
+                    _replace_with_retry(tmp, dst)
+                    replaced.append(name)
+                    ts_sec = rm.mtime_ms / 1000.0
+                    os.utime(dst, (ts_sec, ts_sec))
+            except BaseException as exc:
+                rollback_errors: list[OSError] = []
+                for name in reversed(replaced):
+                    dst = local / name
+                    orig = originals.get(name)
+                    try:
+                        if orig is None:
+                            try:
+                                dst.unlink()
+                            except FileNotFoundError:
+                                pass
+                        else:
+                            atomic_write_bytes(dst, orig[0], mtime_ms=orig[1])
+                    except OSError as rb_exc:
+                        rollback_errors.append(rb_exc)
+                if rollback_errors:
+                    raise OSError(
+                        f"pull rollback failed for unit ({len(rollback_errors)} error(s)): {rollback_errors[0]}"
+                    ) from exc
+                if isinstance(
+                    exc, (_UnitDeferredError, KeyboardInterrupt, SystemExit)
+                ):
+                    raise
+                raise _UnitDeferredError(f"pull failed for unit: {exc}") from exc
+        except BaseException as exc:
+            if isinstance(exc, (_UnitDeferredError, KeyboardInterrupt, SystemExit)):
+                raise
+            raise _UnitDeferredError(f"staging failed for unit: {exc}") from exc
+        finally:
+            for _, tmp, _ in staged:
+                try:
+                    tmp.unlink()
                 except OSError:
-                    old = b""
-                if old != data:
-                    _backup_bytes(local_backups, f"pre-{ts}-{name}", old)
-            atomic_write_bytes(dst, data, mtime_ms=rm.mtime_ms)
+                    pass
+        # Success: only now record pulled entries and baseline updates.
+        for name, _tmp, rm in staged:
             base_files[name] = FileEntry(
                 size=rm.size,
                 sha256=rm.sha256,
@@ -474,10 +725,26 @@ def sync_game(
 
     for unit_key in sorted(units):
         names = sorted(units[unit_key])
+        if any(name in colliding_names for name in names):
+            report.deferred.extend(names)
+            continue
+        if any(name in unstable_local for name in names):
+            report.deferred.extend(names)
+            continue
+        if any(name in recent_local for name in names):
+            report.deferred.extend(names)
+            continue
         local_present = {n: local_files[n] for n in names if n in local_files}
         remote_present = {n: remote_manifest[n] for n in names if n in remote_manifest}
 
-        local_changed = any(
+        missing_remote_names = sorted(
+            n
+            for n in local_present
+            if n in base_files
+            and local_present[n].sha256 == base_files[n].sha256
+            and n not in remote_manifest
+        )
+        local_changed = bool(missing_remote_names) or any(
             n in local_present
             and (n not in base_files or local_present[n].sha256 != base_files[n].sha256)
             for n in names
@@ -500,7 +767,9 @@ def sync_game(
             report.unchanged.extend(names)
             continue
 
-        # Partial-write guard: defer the WHOLE unit if any remote file is incomplete.
+        # Partial-write guard: read each remote file ONCE, verify size/hash,
+        # and defer the WHOLE unit if any remote file is incomplete.
+        verified_remote: dict[str, bytes] = {}
         if remote_changed:
             partial = False
             for name, rm in remote_present.items():
@@ -509,10 +778,11 @@ def sync_game(
                     if not remote_file.is_file():
                         partial = True
                         break
-                    actual = _file_entry(remote_file, group=rm.group, device=rm.device)
-                    if actual.size != rm.size or actual.sha256 != rm.sha256:
+                    data = remote_file.read_bytes()
+                    if len(data) != rm.size or _sha256_bytes(data) != rm.sha256:
                         partial = True
                         break
+                    verified_remote[name] = data
                 except OSError:
                     partial = True
                     break
@@ -520,47 +790,66 @@ def sync_game(
                 report.deferred.extend(sorted(remote_present))
                 continue
 
-        if local_changed and not remote_changed:
-            push_unit(sorted(local_present), backup_existing=True)
-            manifest_dirty = True
-        elif remote_changed and not local_changed:
-            pull_unit(sorted(remote_present), backup_existing=True)
-        elif local_changed and remote_changed:
-            local_mtime = _unit_mtime(local_present)
-            remote_mtime = _unit_mtime(remote_present)
-            ts = _utc_timestamp()
-            unit_label = ", ".join(sorted(both_names))
-            if local_mtime >= remote_mtime:
-                remote_dev = _unit_device(remote_present, fallback="remote")
-                for name in sorted(remote_present):
-                    try:
-                        loser_bytes = (remote_game / name).read_bytes()
-                    except OSError:
-                        continue
-                    bak_name = f"conflict-{ts}-{remote_dev}-{name}"
-                    _backup_bytes(local_backups, bak_name, loser_bytes)
-                    _backup_bytes(remote_backups, bak_name, loser_bytes)
-                push_unit(sorted(local_present), backup_existing=False)
+        try:
+            if local_changed and not remote_changed:
+                push_unit(sorted(local_present), backup_existing=True)
                 manifest_dirty = True
-                report.conflicts.append(
-                    f"{unit_label}: local won ({device_tag}), remote backed up"
+            elif remote_changed and not local_changed:
+                pull_unit(
+                    sorted(remote_present),
+                    backup_existing=True,
+                    verified_remote=verified_remote,
+                    unit_names=names,
                 )
+            elif local_changed and remote_changed:
+                local_mtime = _unit_mtime(local_present)
+                remote_mtime = _unit_mtime(remote_present)
+                ts = _utc_timestamp()
+                unit_label = ", ".join(sorted(both_names))
+                if local_mtime >= remote_mtime:
+                    remote_dev = _unit_device(remote_present, fallback="remote")
+                    for name in sorted(remote_present):
+                        loser_bytes = verified_remote.get(name)
+                        if loser_bytes is None:
+                            raise _UnitDeferredError(
+                                f"missing verified remote bytes for {name}"
+                            )
+                        bak_name = f"conflict-{ts}-{remote_dev}-{name}"
+                        _backup_bytes(local_backups, bak_name, loser_bytes)
+                        _backup_bytes(remote_backups, bak_name, loser_bytes)
+                    push_unit(sorted(local_present), backup_existing=False)
+                    manifest_dirty = True
+                    report.conflicts.append(
+                        f"{unit_label}: local won ({device_tag}), remote backed up"
+                    )
+                else:
+                    local_dev = _sanitize_device_tag(device_tag, fallback="pc")
+                    for name in sorted(local_present):
+                        loser_bytes = local_bytes.get(name)
+                        if loser_bytes is None:
+                            raise _UnitDeferredError(
+                                f"missing snapshotted local bytes for {name}"
+                            )
+                        bak_name = f"conflict-{ts}-{local_dev}-{name}"
+                        _backup_bytes(local_backups, bak_name, loser_bytes)
+                        _backup_bytes(remote_backups, bak_name, loser_bytes)
+                    pull_unit(
+                        sorted(remote_present),
+                        backup_existing=False,
+                        verified_remote=verified_remote,
+                        unit_names=names,
+                    )
+                    if missing_remote_names:
+                        push_unit(missing_remote_names, backup_existing=False)
+                        manifest_dirty = True
+                    report.conflicts.append(
+                        f"{unit_label}: remote won ({_unit_device(remote_present)}), local backed up"
+                    )
             else:
-                local_dev = _sanitize_device_tag(device_tag, fallback="pc")
-                for name in sorted(local_present):
-                    try:
-                        loser_bytes = (local / name).read_bytes()
-                    except OSError:
-                        continue
-                    bak_name = f"conflict-{ts}-{local_dev}-{name}"
-                    _backup_bytes(local_backups, bak_name, loser_bytes)
-                    _backup_bytes(remote_backups, bak_name, loser_bytes)
-                pull_unit(sorted(remote_present), backup_existing=False)
-                report.conflicts.append(
-                    f"{unit_label}: remote won ({_unit_device(remote_present)}), local backed up"
-                )
-        else:
-            report.unchanged.extend(names)
+                report.unchanged.extend(names)
+        except _UnitDeferredError:
+            report.deferred.extend(names)
+            continue
 
     # Remote manifest LAST: only after every remote payload & backup is durable,
     # and merge against the latest on-disk manifest so concurrent pushes from another
@@ -570,9 +859,15 @@ def sync_game(
         latest_doc = _load_json_dict(manifest_path)
         merged_files: dict[str, FileEntry] = {}
         if latest_doc is not None and latest_doc.get("version") == MANIFEST_VERSION:
-            merged_files.update(_parse_entries(latest_doc.get("files"), ()))
+            merged_files.update(_parse_entries(latest_doc.get("files"), excludes))
         for name, entry in remote_manifest.items():
-            if name in pushed_set or name not in merged_files:
+            if name in pushed_set:
+                merged_files[name] = entry
+            elif name not in merged_files:
+                merged_files[name] = entry
+        for name in pushed_set:
+            entry = remote_manifest.get(name)
+            if entry is not None:
                 merged_files[name] = entry
         manifest_doc_out = {
             "version": MANIFEST_VERSION,
@@ -597,6 +892,8 @@ def sync_game(
 
     _prune_pre_backups(local_backups)
     _prune_pre_backups(remote_backups)
+    _prune_conflict_backups(local_backups)
+    _prune_conflict_backups(remote_backups)
     return report
 
 
@@ -719,8 +1016,14 @@ def main(argv: list[str] | None = None) -> int:
                             drive_root=args.drive_root,
                             device_id=args.device,
                             extra_excludes=args.exclude,
+                            min_age_ms=500,
                         )
                         print(json.dumps(report.to_dict(), ensure_ascii=False))
+                    except SyncLockedError as exc:
+                        print(
+                            f"sync-saves (watch lock busy, skipping cycle): {exc}",
+                            file=sys.stderr,
+                        )
                     except OSError as exc:
                         print(f"sync-saves (watch transient error): {exc}", file=sys.stderr)
                     cycles += 1
@@ -743,6 +1046,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"sync-saves: {exc}", file=sys.stderr)
         return 2
+    except SyncLockedError as exc:
+        print(f"sync-saves (locked): {exc}", file=sys.stderr)
+        return 3
     except OSError as exc:
         print(f"sync-saves (I/O error, drive offline?): {exc}", file=sys.stderr)
         return 3

@@ -34,6 +34,7 @@ class SideControlsOverlay(
     private val activity: Activity,
     private val gameId: String,
     private val prefs: GameControlPrefs,
+    private val driveSyncSignedIn: Boolean = false,
     private var logicalW: Int,
     private var logicalH: Int,
     private val onPortraitTopAlignChanged: (Boolean) -> Unit,
@@ -163,6 +164,13 @@ class SideControlsOverlay(
         }
     }
 
+    private fun syncQueuedMessage(): String =
+        if (driveSyncSignedIn) {
+            "Google Drive save sync queued"
+        } else {
+            "Google Drive not connected — sign in from Launcher"
+        }
+
     fun releaseAllInputs() {
         holdResetters.forEach { it() }
         val keysCopy = heldKeys.toList()
@@ -286,7 +294,7 @@ class SideControlsOverlay(
         if (onSyncNowRequested != null) {
             val syncBtn = makeTapButton("☁", textSizeSp = 12f, heightDp = 32) {
                 onSyncNowRequested.invoke()
-                Toast.makeText(activity, "Google Drive save sync queued", Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, syncQueuedMessage(), Toast.LENGTH_SHORT).show()
             }
             topRow.addView(syncBtn, weightedParams(weight = 0.9f, rightMarginDp = 4))
         }
@@ -529,7 +537,7 @@ class SideControlsOverlay(
         if (onSyncNowRequested != null) {
             actions.add("☁️ Sync Saves Now (Google Drive)" to {
                 onSyncNowRequested.invoke()
-                Toast.makeText(activity, "Google Drive save sync queued", Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, syncQueuedMessage(), Toast.LENGTH_SHORT).show()
             })
         }
         AlertDialog.Builder(activity)

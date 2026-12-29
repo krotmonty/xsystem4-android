@@ -22,6 +22,7 @@ class XSystem4Activity : SDLActivity() {
         const val EXTRA_SAVE_DIR = "SAVE_DIR"
         const val EXTRA_ENCODING = "ENCODING"
         const val EXTRA_GAME_NAME = "GAME_NAME"
+        const val EXTRA_DRIVE_SYNC_SIGNED_IN = "DRIVE_SYNC_SIGNED_IN"
         const val EXTRA_VIEW_WIDTH = "VIEW_WIDTH"
         const val EXTRA_VIEW_HEIGHT = "VIEW_HEIGHT"
         const val COMMAND_OPEN_PLAYING_MANUAL = 0x8000  // xsystem4/src/hll/SystemService.c
@@ -30,6 +31,7 @@ class XSystem4Activity : SDLActivity() {
     private lateinit var controlPrefs: GameControlPrefs
     private var sideControlsOverlay: SideControlsOverlay? = null
     private var saveFolderObserver: SaveFolderObserver? = null
+    private var activeMarkerFile: File? = null
     private var currentGameId: String = "default"
     private var safeLeft = 0
     private var safeTop = 0
@@ -56,7 +58,21 @@ class XSystem4Activity : SDLActivity() {
         SDLActivity.setWindowStyle(true)
 
         setupSaveFolderObserver()
+        writeGameActiveMarker()
         setupSideControlsOverlay()
+    }
+
+    private fun writeGameActiveMarker() {
+        val saveDirPath = intent.getStringExtra(EXTRA_SAVE_DIR) ?: return
+        val saveDir = File(saveDirPath)
+        if (!saveDir.exists() && !saveDir.mkdirs() && !saveDir.isDirectory) return
+        val marker = File(saveDir, ".game-active")
+        try {
+            marker.writeText(Process.myPid().toString(), Charsets.UTF_8)
+            marker.setLastModified(System.currentTimeMillis())
+            activeMarkerFile = marker
+        } catch (_: Exception) {
+        }
     }
 
     private fun setupSaveFolderObserver() {
@@ -78,6 +94,7 @@ class XSystem4Activity : SDLActivity() {
             activity = this,
             gameId = currentGameId,
             prefs = controlPrefs,
+            driveSyncSignedIn = intent.getBooleanExtra(EXTRA_DRIVE_SYNC_SIGNED_IN, false),
             logicalW = logicalW,
             logicalH = logicalH,
             onPortraitTopAlignChanged = { _ ->
@@ -205,7 +222,13 @@ class XSystem4Activity : SDLActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        writeGameActiveMarker()
+    }
+
     override fun onPause() {
+        writeGameActiveMarker()
         sideControlsOverlay?.releaseAllInputs()
         XSystem4Native.resetInputState()
         XSystem4Native.spatialClear()
@@ -285,20 +308,29 @@ class XSystem4Activity : SDLActivity() {
     }
 
     override fun onDestroy() {
-        saveFolderObserver?.flushNow("on_destroy")
-        saveFolderObserver?.stop()
-        saveFolderObserver = null
         sideControlsOverlay?.releaseAllInputs()
         XSystem4Native.resetInputState()
         try {
-            // Let SDL stop and join its native thread before shutting down spatial IPC and killing :game.
+            // Let SDL stop and join its native thread before flushing saves, removing the
+            // .game-active marker, shutting down spatial IPC, and killing :game.
             super.onDestroy()
         } finally {
             try {
-                XSystem4Native.spatialShutdown()
-            } catch (_: Throwable) {
+                try {
+                    activeMarkerFile?.delete()
+                } catch (_: Exception) {
+                }
+                activeMarkerFile = null
+                saveFolderObserver?.flushNow("on_destroy")
+                saveFolderObserver?.stop()
+                saveFolderObserver = null
+            } finally {
+                try {
+                    XSystem4Native.spatialShutdown()
+                } catch (_: Throwable) {
+                }
+                Process.killProcess(Process.myPid())
             }
-            Process.killProcess(Process.myPid())
         }
     }
 

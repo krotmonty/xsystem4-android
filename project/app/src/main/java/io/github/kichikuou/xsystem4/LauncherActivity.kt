@@ -24,6 +24,7 @@ import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import io.github.kichikuou.xsystem4.sync.AndroidKeystoreCipher
 import io.github.kichikuou.xsystem4.sync.DriveAuthManager
 import io.github.kichikuou.xsystem4.sync.SaveSyncCoordinator
 import io.github.kichikuou.xsystem4.sync.SaveSyncRules
@@ -251,6 +252,14 @@ class LauncherActivity : Activity(), GameListObserver {
     }
 
     private fun importOAuthClientJson(uri: Uri) {
+        if (!AndroidKeystoreCipher.isSupported()) {
+            Toast.makeText(
+                this,
+                "Google Drive sync requires Android 6.0 (API 23) or higher",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         val raw = try {
             contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
         } catch (e: Exception) {
@@ -273,6 +282,14 @@ class LauncherActivity : Activity(), GameListObserver {
     }
 
     private fun showDriveSyncDialog() {
+        if (!AndroidKeystoreCipher.isSupported()) {
+            Toast.makeText(
+                this,
+                "Google Drive sync requires Android 6.0 (API 23) or higher",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         val configured = driveAuth.isConfigured()
         val signedIn = driveAuth.isSignedIn()
         val options = mutableListOf<String>()
@@ -304,7 +321,7 @@ class LauncherActivity : Activity(), GameListObserver {
                     "Sign in with Google Drive" -> startInteractiveDriveSignIn()
                     "Sync All Games Now" -> triggerSyncAllGames("dialog_manual")
                     "Sign Out of Google Drive" -> {
-                        driveAuth.signOut()
+                        driveAuth.signOut(this)
                         adapter.notifyDataSetChanged()
                         Toast.makeText(this, "Signed out of Google Drive", Toast.LENGTH_SHORT).show()
                     }
@@ -467,6 +484,7 @@ class LauncherActivity : Activity(), GameListObserver {
         i.putExtra(XSystem4Activity.EXTRA_SAVE_DIR, item.savedir!!.path)
         i.putExtra(XSystem4Activity.EXTRA_ENCODING, item.encoding)
         i.putExtra(XSystem4Activity.EXTRA_GAME_NAME, item.name)
+        i.putExtra(XSystem4Activity.EXTRA_DRIVE_SYNC_SIGNED_IN, driveAuth.isSignedIn())
         i.putExtra(XSystem4Activity.EXTRA_VIEW_WIDTH, item.viewWidth)
         i.putExtra(XSystem4Activity.EXTRA_VIEW_HEIGHT, item.viewHeight)
         startActivity(i)
