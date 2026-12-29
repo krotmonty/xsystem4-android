@@ -158,14 +158,21 @@ class XSystem4Activity : SDLActivity() {
         val h = surface.height
         if (w <= 0 || h <= 0) return
 
-        val (originX, originY) = reportSurfaceOrigin()
+        reportSurfaceOrigin()
+        val winLoc = IntArray(2)
+        surface.getLocationInWindow(winLoc)
+        val decor = window?.decorView
         val relInsets = SideControlsLayoutMath.toSurfaceRelativeSafeInsets(
             windowSafeLeft = safeLeft,
             windowSafeTop = safeTop,
             windowSafeRight = safeRight,
             windowSafeBottom = safeBottom,
-            surfaceOriginX = originX,
-            surfaceOriginY = originY
+            surfaceOriginX = winLoc[0],
+            surfaceOriginY = winLoc[1],
+            windowWidth = decor?.width ?: 0,
+            windowHeight = decor?.height ?: 0,
+            surfaceWidth = w,
+            surfaceHeight = h
         )
 
         val topAlign = controlPrefs.isPortraitTopAlign(currentGameId)
@@ -190,8 +197,17 @@ class XSystem4Activity : SDLActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            sideControlsOverlay?.releaseAllInputs()
+            XSystem4Native.resetInputState()
+        }
+    }
+
     override fun onPause() {
         sideControlsOverlay?.releaseAllInputs()
+        XSystem4Native.resetInputState()
         XSystem4Native.spatialClear()
         saveFolderObserver?.flushNow("on_pause")
         super.onPause()
@@ -273,11 +289,15 @@ class XSystem4Activity : SDLActivity() {
         saveFolderObserver?.stop()
         saveFolderObserver = null
         sideControlsOverlay?.releaseAllInputs()
-        XSystem4Native.spatialShutdown()
+        XSystem4Native.resetInputState()
         try {
-            // Let SDL stop and join its native thread before terminating the game process.
+            // Let SDL stop and join its native thread before shutting down spatial IPC and killing :game.
             super.onDestroy()
         } finally {
+            try {
+                XSystem4Native.spatialShutdown()
+            } catch (_: Throwable) {
+            }
             Process.killProcess(Process.myPid())
         }
     }

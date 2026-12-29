@@ -24,6 +24,9 @@ object XSystem4Native {
     private external fun nativeSetPortraitTopAlign(enabled: Boolean, topInsetPx: Int)
 
     @JvmStatic
+    private external fun nativeResetInputState()
+
+    @JvmStatic
     private external fun nativeSpatialClear()
 
     @JvmStatic
@@ -54,6 +57,10 @@ object XSystem4Native {
 
     fun setPortraitTopAlign(enabled: Boolean, topInsetPx: Int) {
         safeCall { nativeSetPortraitTopAlign(enabled, topInsetPx) }
+    }
+
+    fun resetInputState() {
+        safeCall { nativeResetInputState() }
     }
 
     fun spatialClear() {

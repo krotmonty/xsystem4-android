@@ -55,6 +55,7 @@ class SideControlsOverlay(
     private val holdResetters = mutableListOf<() -> Unit>()
 
     private var lastLayout: SideBarLayout? = null
+    private var lastPortraitRestoreHost: RectPx = RectPx.EMPTY
 
     private val leftPanel: LinearLayout
     private val rightPanel: LinearLayout
@@ -136,17 +137,22 @@ class SideControlsOverlay(
             LayoutOrientation.PORTRAIT_LETTERBOX -> {
                 leftPanel.visibility = View.GONE
                 rightPanel.visibility = View.GONE
-                hiddenRestoreChip.visibility = View.GONE
-                if (layout.bottomBar.isEmpty) {
-                    portraitDock.visibility = View.GONE
-                } else {
+                lastPortraitRestoreHost = SideControlsLayoutMath.computePortraitRestoreChipHostRect(
+                    surfaceW = surfaceW,
+                    surfaceH = surfaceH,
+                    layout = layout,
+                    safeLeft = safeLeft,
+                    safeTop = safeTop,
+                    safeRight = safeRight,
+                    safeBottom = safeBottom
+                )
+                if (!layout.bottomBar.isEmpty) {
                     positionView(portraitDock, layout.bottomBar)
-                    portraitDock.visibility = if (preset == ControlPreset.HIDDEN) View.GONE else View.VISIBLE
-                    if (preset == ControlPreset.HIDDEN) {
-                        positionRestoreChip(layout.bottomBar)
-                        hiddenRestoreChip.visibility = View.VISIBLE
-                    }
                 }
+                if (!lastPortraitRestoreHost.isEmpty) {
+                    positionRestoreChip(lastPortraitRestoreHost)
+                }
+                applyPresetVisibility()
             }
             LayoutOrientation.EXACT_FIT -> {
                 leftPanel.visibility = View.GONE
@@ -441,8 +447,11 @@ class SideControlsOverlay(
         if (orientation == LayoutOrientation.PORTRAIT_LETTERBOX) {
             leftPanel.visibility = View.GONE
             rightPanel.visibility = View.GONE
-            portraitDock.visibility = if (preset == ControlPreset.HIDDEN) View.GONE else View.VISIBLE
-            hiddenRestoreChip.visibility = if (preset == ControlPreset.HIDDEN) View.VISIBLE else View.GONE
+            val hasBottomBar = !(lastLayout?.bottomBar?.isEmpty ?: true)
+            val hasRestoreHost = !lastPortraitRestoreHost.isEmpty
+            portraitDock.visibility = if (preset == ControlPreset.HIDDEN || !hasBottomBar) View.GONE else View.VISIBLE
+            hiddenRestoreChip.visibility = if (preset == ControlPreset.HIDDEN && hasRestoreHost) View.VISIBLE else View.GONE
+            applyOpacity()
             return
         }
         if (orientation == LayoutOrientation.EXACT_FIT) {

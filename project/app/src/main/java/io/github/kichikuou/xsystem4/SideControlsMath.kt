@@ -67,6 +67,10 @@ object SideControlsLayoutMath {
     /**
      * Converts window-level safe insets into surface-relative insets so cutouts are never
      * double-counted when SDLSurface itself is positioned below a status bar or cutout.
+     *
+     * [surfaceOriginX] and [surfaceOriginY] MUST be window-relative (from `getLocationInWindow`),
+     * matching the coordinate space of [WindowInsets]. Optional window/surface dimensions also
+     * subtract right/bottom gaps when the surface does not reach the window edge (split-screen/freeform).
      */
     fun toSurfaceRelativeSafeInsets(
         windowSafeLeft: Int,
@@ -74,13 +78,31 @@ object SideControlsLayoutMath {
         windowSafeRight: Int,
         windowSafeBottom: Int,
         surfaceOriginX: Int,
-        surfaceOriginY: Int
-    ): RectPx = RectPx(
-        left = max(0, windowSafeLeft - max(0, surfaceOriginX)),
-        top = max(0, windowSafeTop - max(0, surfaceOriginY)),
-        right = max(0, windowSafeRight),
-        bottom = max(0, windowSafeBottom)
-    )
+        surfaceOriginY: Int,
+        windowWidth: Int = 0,
+        windowHeight: Int = 0,
+        surfaceWidth: Int = 0,
+        surfaceHeight: Int = 0
+    ): RectPx {
+        val originX = max(0, surfaceOriginX)
+        val originY = max(0, surfaceOriginY)
+        val gapRight = if (windowWidth > 0 && surfaceWidth > 0) {
+            max(0, windowWidth - (originX + surfaceWidth))
+        } else {
+            0
+        }
+        val gapBottom = if (windowHeight > 0 && surfaceHeight > 0) {
+            max(0, windowHeight - (originY + surfaceHeight))
+        } else {
+            0
+        }
+        return RectPx(
+            left = max(0, windowSafeLeft - originX),
+            top = max(0, windowSafeTop - originY),
+            right = max(0, windowSafeRight - gapRight),
+            bottom = max(0, windowSafeBottom - gapBottom)
+        )
+    }
 
     fun computeViewport(
         surfaceW: Int,
@@ -208,6 +230,38 @@ object SideControlsLayoutMath {
             bottomBar = RectPx.EMPTY,
             topInset = clampedSafeTop
         )
+    }
+
+    /**
+     * Returns a non-empty safe host rect for the portrait HIDDEN-mode restore chip.
+     * Reuses [SideBarLayout.bottomBar] when present; otherwise falls back to a safe strip
+     * inside window safe bounds (preferring space below the viewport, then top-right corner)
+     * so the chip never collapses to (0, 0) over dialogue.
+     */
+    fun computePortraitRestoreChipHostRect(
+        surfaceW: Int,
+        surfaceH: Int,
+        layout: SideBarLayout,
+        safeLeft: Int,
+        safeTop: Int,
+        safeRight: Int,
+        safeBottom: Int
+    ): RectPx {
+        if (!layout.bottomBar.isEmpty) {
+            return layout.bottomBar
+        }
+        val left = max(0, safeLeft)
+        val right = max(left, surfaceW - max(0, safeRight))
+        val top = max(0, safeTop)
+        val bottom = max(top, surfaceH - max(0, safeBottom))
+        if (right <= left || bottom <= top) {
+            return RectPx.EMPTY
+        }
+        val belowViewportTop = max(top, layout.viewport.bottom)
+        if (bottom > belowViewportTop) {
+            return RectPx(left, belowViewportTop, right, bottom)
+        }
+        return RectPx(left, top, right, bottom)
     }
 
     /**

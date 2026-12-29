@@ -119,7 +119,6 @@
 
         <activity
             android:name=".ManualActivity"
-            android:process=":game"
             android:exported="false">
         </activity>
 

@@ -169,4 +169,102 @@ class SideControlsLayoutMathTest {
         )
         assertEquals(RectPx(108, 108, 48, 64), relFullscreen)
     }
+
+    @Test
+    fun surfaceRelativeSafeInsets_windowRelativeWithRightBottomGaps_subtractsOnlyWindowOffsets() {
+        // E.g. lower half of split-screen: window-relative surface origin is (0, 0),
+        // even if screen origin is (0, 1200). Window has top inset 24, bottom inset 64,
+        // and surface fills the full window -> insets stay (0, 24, 0, 64).
+        val splitLower = SideControlsLayoutMath.toSurfaceRelativeSafeInsets(
+            windowSafeLeft = 0,
+            windowSafeTop = 24,
+            windowSafeRight = 0,
+            windowSafeBottom = 64,
+            surfaceOriginX = 0,
+            surfaceOriginY = 0,
+            windowWidth = 1200,
+            windowHeight = 1300,
+            surfaceWidth = 1200,
+            surfaceHeight = 1300
+        )
+        assertEquals(RectPx(0, 24, 0, 64), splitLower)
+
+        // When surface is inset inside the window on right/bottom as well, subtract those gaps.
+        val insetSurface = SideControlsLayoutMath.toSurfaceRelativeSafeInsets(
+            windowSafeLeft = 40,
+            windowSafeTop = 60,
+            windowSafeRight = 50,
+            windowSafeBottom = 80,
+            surfaceOriginX = 20,
+            surfaceOriginY = 60,
+            windowWidth = 1200,
+            windowHeight = 2000,
+            surfaceWidth = 1150,
+            surfaceHeight = 1900
+        )
+        // gapRight = 1200 - (20 + 1150) = 30 -> right = 50 - 30 = 20
+        // gapBottom = 2000 - (60 + 1900) = 40 -> bottom = 80 - 40 = 40
+        assertEquals(RectPx(20, 0, 20, 40), insetSurface)
+    }
+
+    @Test
+    fun portraitRestoreChipHost_whenBottomBarEmpty_fallsBackToSafeCornerWithoutZeroOrigin() {
+        // Tight portrait split-screen where bottomBar collapses to EMPTY (viewport fills up to safeBottom).
+        val layout = SideControlsLayoutMath.computeLayout(
+            surfaceW = 1200,
+            surfaceH = 1000,
+            logicalW = 640,
+            logicalH = 480,
+            portraitTopAlign = true,
+            safeLeft = 20,
+            safeTop = 80,
+            safeRight = 24,
+            safeBottom = 120,
+            portraitBottomDockHeightPx = 180
+        )
+        assertEquals(LayoutOrientation.PORTRAIT_LETTERBOX, layout.orientation)
+        assertTrue(layout.bottomBar.isEmpty)
+
+        val host = SideControlsLayoutMath.computePortraitRestoreChipHostRect(
+            surfaceW = 1200,
+            surfaceH = 1000,
+            layout = layout,
+            safeLeft = 20,
+            safeTop = 80,
+            safeRight = 24,
+            safeBottom = 120
+        )
+        assertFalse("Fallback restore chip host must be non-empty", host.isEmpty)
+        assertTrue("Host must respect safeLeft", host.left >= 20)
+        assertTrue("Host must respect safeTop", host.top >= 80)
+        assertTrue("Host must respect safeRight", host.right <= 1200 - 24)
+        assertTrue("Host must respect safeBottom", host.bottom <= 1000 - 120)
+    }
+
+    @Test
+    fun portraitRestoreChipHost_whenBottomBarPresent_reusesBottomBar() {
+        val layout = SideControlsLayoutMath.computeLayout(
+            surfaceW = 1200,
+            surfaceH = 2608,
+            logicalW = 640,
+            logicalH = 480,
+            portraitTopAlign = true,
+            safeLeft = 0,
+            safeTop = 108,
+            safeRight = 0,
+            safeBottom = 64,
+            portraitBottomDockHeightPx = 180
+        )
+        assertFalse(layout.bottomBar.isEmpty)
+        val host = SideControlsLayoutMath.computePortraitRestoreChipHostRect(
+            surfaceW = 1200,
+            surfaceH = 2608,
+            layout = layout,
+            safeLeft = 0,
+            safeTop = 108,
+            safeRight = 0,
+            safeBottom = 64
+        )
+        assertEquals(layout.bottomBar, host)
+    }
 }
