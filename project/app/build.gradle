@@ -14,12 +14,22 @@ android {
     }
     compileSdkVersion 34
     defaultConfig {
+        applicationId "io.github.krotmonty.xsystem4"
         minSdkVersion 21
         targetSdkVersion 34
-        // So that stripReleaseDebugSymbols task works
-        ndkPath System.getenv("ANDROID_NDK_HOME")
-        versionCode 2
-        versionName "1.0.10" + gitRevision()
+        // So that stripReleaseDebugSymbols task works when NDK is present
+        if (System.getenv("ANDROID_NDK_HOME")) {
+            ndkPath System.getenv("ANDROID_NDK_HOME")
+        }
+        versionCode 3
+        versionName "1.0.10-plus" + gitRevision()
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
     }
     signingConfigs {
         release {
@@ -59,6 +69,7 @@ dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4'
+    testImplementation 'junit:junit:4.13.2'
 }
 
 static String gitRevision() {

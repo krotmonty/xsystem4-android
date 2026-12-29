@@ -1,12 +1,20 @@
 name: Build
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [master, wave1-controls-spatial, "wave*"]
+  workflow_dispatch:
+    inputs:
+      abi_names:
+        description: "Space-separated ABIs to build (default: arm64-v8a)"
+        required: false
+        default: "arm64-v8a"
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     env:
-      ABI_NAMES: arm64-v8a armeabi-v7a x86_64
+      ABI_NAMES: ${{ github.event.inputs.abi_names || 'arm64-v8a' }}
 
     steps:
     - uses: actions/checkout@v6
@@ -14,23 +22,38 @@ jobs:
         submodules: recursive
 
     - name: Install Deps
-      run: sudo apt install ninja-build
+      run: sudo apt-get update && sudo apt-get install -y ninja-build
 
     - name: Native Build
       run: ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME ./build-shared-libs.sh
 
-    - name: App Build
+    - name: Unit Tests & Debug APK Build
+      run: |
+        cd project
+        JAVA_HOME=$JAVA_HOME_17_X64 ./gradlew testDebugUnitTest lintDebug assembleDebug
+
+    - name: Release APK Build (when keystore secret is configured)
+      if: ${{ env.HAS_KEYSTORE == 'true' }}
       run: |
         cd project
         echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > keystore.jks
         JAVA_HOME=$JAVA_HOME_17_X64 ./gradlew assembleRelease
       env:
+        HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
         KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
 
-    - name: Upload artifacts
+    - name: Upload Debug APK
       uses: actions/upload-artifact@v7
       with:
-        path: project/app/build/outputs/apk/release/app-release.apk
-        archive: false
+        name: xsystem4-plus-debug-apk
+        path: project/app/build/outputs/apk/debug/app-debug.apk
+
+    - name: Upload Native Libraries & Assets
+      uses: actions/upload-artifact@v7
+      with:
+        name: xsystem4-native-arm64-v8a
+        path: |
+          project/app/src/main/jniLibs
+          project/app/src/main/assets

@@ -182,6 +182,9 @@ class LauncherActivity : Activity(), GameListObserver {
         i.putExtra(XSystem4Activity.EXTRA_GAME_ROOT, item.path.path)
         i.putExtra(XSystem4Activity.EXTRA_SAVE_DIR, item.savedir!!.path)
         i.putExtra(XSystem4Activity.EXTRA_ENCODING, item.encoding)
+        i.putExtra(XSystem4Activity.EXTRA_GAME_NAME, item.name)
+        i.putExtra(XSystem4Activity.EXTRA_VIEW_WIDTH, item.viewWidth)
+        i.putExtra(XSystem4Activity.EXTRA_VIEW_HEIGHT, item.viewHeight)
         startActivity(i)
     }
 

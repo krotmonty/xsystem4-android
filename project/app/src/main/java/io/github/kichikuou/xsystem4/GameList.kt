@@ -38,7 +38,17 @@ sealed class InstallState {
     data class Failed(val msgId: Int) : InstallState()
 }
 
-data class Item(val name: String, val path: File, val homedir: File, val savedir: File?, val icon: File?, val error: String?, val encoding: String = "sjis") {
+data class Item(
+    val name: String,
+    val path: File,
+    val homedir: File,
+    val savedir: File?,
+    val icon: File?,
+    val error: String?,
+    val encoding: String = "sjis",
+    val viewWidth: Int = 640,
+    val viewHeight: Int = 480
+) {
     companion object {
         fun fromDirectory(dir: File, homedir: File, context: Context): Item {
             var iniFile = File(dir, "System40.ini")
@@ -57,7 +67,17 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
                 return Item(dir.name, dir, homedir, null, icon, err)
             }
             val savedir = File(dir, ini.SaveFolder ?: "SaveData")
-            return Item(ini.gameName, dir, homedir, savedir, icon, null, ini.encoding)
+            return Item(
+                name = ini.gameName,
+                path = dir,
+                homedir = homedir,
+                savedir = savedir,
+                icon = icon,
+                error = null,
+                encoding = ini.encoding,
+                viewWidth = ini.viewWidth,
+                viewHeight = ini.viewHeight
+            )
         }
 
         private fun findIcon(dir: File): File? {
@@ -114,7 +134,13 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
     }
 }
 
-data class System40Ini(val gameName: String?, val SaveFolder: String?, val encoding: String) {
+data class System40Ini(
+    val gameName: String?,
+    val SaveFolder: String?,
+    val encoding: String,
+    val viewWidth: Int = 640,
+    val viewHeight: Int = 480
+) {
     companion object {
         // `encoding` is the value of the encoding setting in .xsys4rc. If it is not given, the
         // encoding is detected from the content of the file.
@@ -122,18 +148,27 @@ data class System40Ini(val gameName: String?, val SaveFolder: String?, val encod
             val bytes = file.readBytes()
             val enc = encoding ?: detectEncoding(bytes)
             val charset = charsetOrNull(enc) ?: Charset.forName("Shift_JIS")
-            val regex = Regex("""(\w+)\s*=\s*"(.*)"""")
+            val stringRegex = Regex("""(\w+)\s*=\s*"(.*)"""")
+            val intRegex = Regex("""(\w+)\s*=\s*(\d+)""")
             var gameName: String? = null
             var SaveFolder: String? = null
+            var viewWidth = 640
+            var viewHeight = 480
             for (line in String(bytes, charset).lines()) {
-                regex.matchEntire(line)?.let {
+                val trimmed = line.trim()
+                stringRegex.matchEntire(trimmed)?.let {
                     when (it.groupValues[1]) {
                         "GameName" -> gameName = it.groupValues[2]
                         "SaveFolder" -> SaveFolder = it.groupValues[2]
                     }
+                } ?: intRegex.matchEntire(trimmed)?.let {
+                    when (it.groupValues[1]) {
+                        "ViewWidth" -> viewWidth = it.groupValues[2].toIntOrNull()?.takeIf { v -> v > 0 } ?: viewWidth
+                        "ViewHeight" -> viewHeight = it.groupValues[2].toIntOrNull()?.takeIf { v -> v > 0 } ?: viewHeight
+                    }
                 }
             }
-            return System40Ini(gameName, SaveFolder, enc)
+            return System40Ini(gameName, SaveFolder, enc, viewWidth, viewHeight)
         }
 
         private fun charsetOrNull(name: String): Charset? =
